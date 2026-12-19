@@ -7,6 +7,11 @@
 //! resets to it after every tic, so per-tic UPLC allocations are
 //! rewound while guest linear memory persists.
 
+pub mod hydra_head;
+pub mod match2p;
+pub mod offchain;
+pub mod sdl_window;
+
 use std::path::Path;
 use std::time::Instant;
 
@@ -212,6 +217,14 @@ impl Host {
         let sha = hex(&Sha256::digest(fb));
         let blake = hex(&uplcrane::builtins::blake2b_256(fb));
         Ok((fb_ptr, gametic, sha, blake))
+    }
+
+    /// Copy of the 320x200 RGBA framebuffer at `fb_ptr`.
+    pub fn framebuffer_at(&self, fb_ptr: usize) -> Option<Vec<u8>> {
+        self.ctx
+            .linear_mem()
+            .get(fb_ptr..fb_ptr + FB_LEN)
+            .map(|s| s.to_vec())
     }
 
     pub fn stats(&self) -> uplcrane::LazyStats {

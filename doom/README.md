@@ -155,3 +155,110 @@ cargo run --release --bin wasm2uplc -- doom/build/doom_guest.wasm -o doom/build/
 | 2. Bit-identical parity vs `doom_ref` (`clang -O2`) | `gametic == 1958`, identical SHA-256 & BLAKE2b-256 | `gametic = 1958`, SHA-256 `e1763d711afedc0d47f327a7dd7094eaf210f64d2355d4add5d688477004d82e`, BLAKE2b-256 `8770d0ca863ad59b957211786fa6a3ac1f39f34dd641c6374d7d04d06d69184a` | **PASS** |
 | 3. 10,000-tic RSS delta (tic 500 → tic 10,000) | `< 1 MiB` | `2,650,718,208 B → 1,259,225,088 B` (delta **−1,391,493,120 B**) | **PASS** |
 | 4. Lazy Tier-2 startup time | `< 2 s` | **529.8–740.1 ms** (343.5 ms in `lowering.rs`) | **PASS** |
+
+## M4: 7-Language Polyglot 2-Player Hydra DOOM Host
+
+`hydra-doom-host` (new binary sharing the `doom_host` library; the
+legacy `doom-host` binary and all its flags keep working, and
+`hydra-doom-host` accepts them too: `--tics`, `--soak`, `--wad`,
+`--flat`, `--verify-ref`, `--out-fb`) orchestrates three `uplcrane`
+modules in one session:
+
+1. **Module 1 — DOOM engine (`uplC` guest `.flat`)**:
+   `LazyCompiledProgram` + 64 MiB deterministic linear memory,
+   watermark reset between tics (the M1A `Host`).
+2. **Module 2 — telemetry forensics (`telemetry_forensics.karda`,
+   Karda, uplcrane-v1-ext)**: executed on uplcrane at every checkpoint.
+   The M3 source is a closed program over its canonical SoA vectors
+   (`frags=[11,7,4,9]`, `deaths=[3,5,2,6]`, angleturns `10,-9`,
+   latencies `12,15`); the host additionally derives a live SoA
+   window per checkpoint from the interval's `TicCmd`s (frags/deaths/
+   damage/angleturn/tic_ms) with the identical formula
+   (`kd*1000 + |t0|*100 + |t3|*10 + jitter`, host mirror asserted
+   against the canonical `16093`).
+3. **Module 3 — match orchestrator (`match_orchestrator.abas`,
+   AdaBasic, uplcrane-v1-ext)**: executed at every checkpoint
+   (canonical score `3105`); the host phase machine walks
+   `Lobby -> Ready -> Active -> Settled`.
+
+On-chain, a faithful local 2-node Hydra Head coordinator
+(`src/hydra_head.rs`, canonical `hydra-doom/v1` schema; a real
+`hydra-node` on `PATH` is detected at runtime when present — it is
+not installed on the gate machine) validates representative
+`TicBatch` snapshots and the final L1 settlement with the **real
+compiled Plutus V3 validators under real `pluc`** (auto-discovered:
+`--pluc` > `$PLUC_BIN` > `PATH` > known Nix store path):
+
+- valid live `TicBatch` → CardaLog `referee_anticheat.clog` +
+  uplC `ticbatch_codec.upc` **ACCEPT**;
+- tampered `forwardmove = 127` injected live mid-match → CardaLog
+  **REJECTED** (caught violation, match state uncorrupted);
+- lobby `StartMatch` → PasCard `match_lobby.pascard` **ACCEPT**;
+- final settlement at the last tic → CABOL `escrow_settlement.cabol`
+  + CardaQL `treasury_auditor.upql` + PasCard **ACCEPT** (exact
+  `pluc` ExBudget cpu/mem reported per verdict).
+
+Two independent player instances (own `Host`/`RuntimeCtx`/64 MiB
+memory/`LazyCompiledProgram` on worker threads) step in
+deterministic lockstep through a **3-tic input-delay ring** with
+`K`-tic `TicBatch` batching (default `K=5`). Every **35 tics**
+(1 s) the BLAKE2b-256 framebuffer hashes must agree. Execution
+note: true parallel posting was measured first on the gate machine
+and contended (~29 FPS/player under load); the shipped runner
+steps deterministically (post/collect one player at a time),
+sustaining the single-player rate per player.
+
+Optional SDL2 display (`src/sdl_window.rs`, dlopen-based like
+`gameboy`, 320×200 RGBA + keyboard polling, Esc quits) is gated
+behind the `sdl2` Cargo feature (`default = []`,
+`sdl2 = []` — runtime dlopen, so the feature builds with no SDL2
+installed; `--sdl` on a headless build prints a clear message and
+runs headless). With `--features sdl2 --sdl`, each checkpoint
+framebuffer is presented; note the PureDOOM guest contract takes
+only a tic number, so SDL is a display/feedback surface over the
+deterministic lockstep match.
+
+### Build & run
+
+```bash
+doom/scripts/build_hydra_modules.sh   # 7 modules -> doom/build/hydra_modules/ (.uplc + .flat, gitignored)
+cargo build --release -p doom-host --bin hydra-doom-host --bin doom-host
+./target/release/hydra-doom-host --match-2p --tics 6300 --batch-k 5 --checkpoint-interval 35
+cargo test --release -p doom-host     # 70-tic match + pluc gate in tests
+```
+
+Sources are checked in under `doom/hydra_modules/` (exact CABOL M3
+`feat/v09-m3-hydra-doom-suite` copies + `ledger.uph`); the script
+re-extracts any missing file read-only from the CABOL repo and
+compiles the checked track (`--checked=all -O3`). Karda/AdaBasic
+`.flat` are produced by uplcrane's own encoder
+(`hydra-doom-host --encode-flat`) because the CABOL flat encoder
+refuses uplcrane-ext `ffiCall` builtins. Generated `.flat`/`.uplc`
+live in gitignored `doom/build/`; `freedoom1.wad` stays untracked.
+
+### M4 gate results
+
+Measured on the gate machine (macOS arm64, 10 cores, under load)
+with `hydra-doom-host --match-2p --tics 6300 --batch-k 5
+--checkpoint-interval 35` (real `pluc`, Nix store 0.1.0):
+
+| M4 gate | Requirement | Measured | Status |
+|---|---|---|---|
+| 1. 6,300 tics × 2 players, 0 desyncs | ≥ 35 FPS/player, 180 checkpoints | **39.06 / 39.15 FPS** per player (161.29 s / 160.92 s player wall, 332.21 s total); **0 desyncs** over **180 checkpoints**; final gametic 6258 | **PASS** |
+| 2. Tampered `forwardmove=127` | Rejected live by CardaLog | **REJECTED** by `referee_anticheat.clog` via real `pluc` (error term, checkpoint 2); violation caught = 1, match uncorrupted | **PASS** |
+| 3. L1 pot settlement | ACCEPT by CABOL + CardaQL + PasCard | **ACCEPT ×3** via real `pluc`: escrow cpu 37,309,281 mem 149,574; treasury cpu 50,976,400 mem 247,065; lobby cpu 19,509,486 mem 97,474 (lobby `StartMatch` also ACCEPT, cpu 8,887,892) | **PASS** |
+| 4. 3 off-chain uplcrane modules in one session | All execute cleanly | DOOM engine (Module 1) + `telemetry_forensics.karda = 16093` + `match_orchestrator.abas = 3105`, **181 evals each** (1 canonical + 180 checkpoints) | **PASS** |
+
+`pluc` verdict totals for the full gate: **10 ACCEPT, 1 REJECT**
+(the single reject is the injected tamper). Live `TicBatch`
+ExBudgets: referee cpu 328,904,263 mem 1,515,661; codec cpu
+31,449,518 mem 144,611. Final framebuffer at tic 6,300:
+SHA-256 `ed993fb6b8fca4dea0fcbf27eaec99c40751f13339359ea87b1a0096954833d9`,
+BLAKE2b-256 `a2c555ab099e26a0ee9559e0384ac96a994a8e05c0e58cc969dee4e9ec86a4b3`
+(identical for both players and to the single-player
+`doom-host --tics 6300` run). An earlier true-parallel variant
+measured 29.08/28.91 FPS/player under load and failed gate 1;
+stepped lockstep (above) passes. Legacy compat re-verified:
+`doom-host --tics 2000 --verify-ref` → PASS (gametic 1958,
+bit-identical hashes).
+

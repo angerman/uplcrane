@@ -8,6 +8,17 @@ description = "doom-host runner: PureDOOM guest (wasm2uplc .flat) on uplcrane La
 name = "doom-host"
 path = "src/main.rs"
 
+[[bin]]
+name = "hydra-doom-host"
+path = "src/hydra_main.rs"
+
+[features]
+default = []
+# Optional SDL2 framebuffer window (dlopen-based at runtime, like
+# gameboy/src/sdl_window.rs, so enabling the feature never requires
+# SDL2 at compile/link time; headless builds never need it).
+sdl2 = []
+
 [dependencies]
 uplcrane = { path = ".." }
 libc = "0.2"
