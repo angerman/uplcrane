@@ -1,0 +1,17 @@
+[package]
+name = "wasm2uplc"
+version = "0.1.0"
+edition = "2024"
+description = "WebAssembly (MVP + bulk-memory subset) to uplcrane-v2 UPLC .flat lowerer (doom_guest)"
+
+[[bin]]
+name = "wasm2uplc"
+path = "src/main.rs"
+
+[dependencies]
+uplcrane = { path = "../.." }
+wasmparser = "=0.244.0"
+num-bigint = "0.4"
+
+[profile.release]
+opt-level = 3

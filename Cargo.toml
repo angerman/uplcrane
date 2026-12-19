@@ -5,7 +5,7 @@ edition = "2024"
 description = "Experimental high-performance Untyped Plutus Core (UPLC) runtime powered by Cranelift JIT"
 
 [workspace]
-members = [".", "gameboy"]
+members = [".", "gameboy", "doom/wasm2uplc"]
 resolver = "3"
 
 [dependencies]

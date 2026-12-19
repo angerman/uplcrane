@@ -302,11 +302,12 @@ pub struct RuntimeCtx {
     const_ml_len: usize,
     const_arrays_len: usize,
     const_values_len: usize,
-    /// Pinned 32 MiB zero-initialized ILP32 linear memory (`uplcrane-v2`).
+    /// Zero-initialized ILP32 linear memory (`uplcrane-v2`); 32 MiB by
+    /// default, resizable via [`Self::resize_linear_mem`].
     pub linear_mem: Box<[u8]>,
     /// Raw base of `linear_mem`, read directly by the Tier-2 Cranelift JIT.
     pub linear_mem_base: *mut u8,
-    /// Length of `linear_mem` (always [`LINEAR_MEM_SIZE`] today).
+    /// Length of `linear_mem`.
     pub linear_mem_len: usize,
 }
 
@@ -332,9 +333,22 @@ pub fn default_rt_helpers() -> [usize; 14] {
 
 impl RuntimeCtx {
     pub fn new(budget: ExBudget, track_budget: bool, constants: &[Constant]) -> Self {
+        Self::with_linear_mem_size(LINEAR_MEM_SIZE, budget, track_budget, constants)
+    }
+
+    /// Create a context with a custom-sized zero-initialized linear memory
+    /// (e.g. 64 MiB so the full unmodified `freedoom1.wad` fits at the
+    /// guest's 16 MiB WAD slot alongside its heap). [`Self::new`] keeps the
+    /// 32 MiB [`LINEAR_MEM_SIZE`] default.
+    pub fn with_linear_mem_size(
+        linear_mem_bytes: usize,
+        budget: ExBudget,
+        track_budget: bool,
+        constants: &[Constant],
+    ) -> Self {
         let mut arena = BumpArena::new();
         let (bump_ptr, bump_end) = arena.alloc_slab(64 * 1024);
-        let mut linear_mem = vec![0u8; LINEAR_MEM_SIZE].into_boxed_slice();
+        let mut linear_mem = vec![0u8; linear_mem_bytes].into_boxed_slice();
         let linear_mem_base = linear_mem.as_mut_ptr();
         let linear_mem_len = linear_mem.len();
         let mut ctx = Self {
@@ -423,7 +437,22 @@ impl RuntimeCtx {
         self.track_budget = track_budget;
     }
 
-    /// Shared view of the pinned 32 MiB ILP32 linear memory.
+    /// Resize the linear memory to `bytes`, preserving the common prefix
+    /// (zero-extending when growing). Updates the raw base/length the
+    /// Tier-2 JIT reads, so call with no JIT frames live.
+    pub fn resize_linear_mem(&mut self, bytes: usize) {
+        if bytes == self.linear_mem_len {
+            return;
+        }
+        let mut next = vec![0u8; bytes].into_boxed_slice();
+        let keep = bytes.min(self.linear_mem_len);
+        next[..keep].copy_from_slice(&self.linear_mem[..keep]);
+        self.linear_mem_base = next.as_mut_ptr();
+        self.linear_mem_len = bytes;
+        self.linear_mem = next;
+    }
+
+    /// Shared view of the pinned ILP32 linear memory.
     pub fn linear_mem(&self) -> &[u8] {
         &self.linear_mem
     }

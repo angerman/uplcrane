@@ -64,6 +64,54 @@ pub enum Term {
     },
 }
 
+impl Drop for Term {
+    /// Dismantle deep terms iteratively. Generated programs nest
+    /// let/Apply chains thousands deep (one per frozen sequence step);
+    /// the derived drop glue recurses along the chain and overflows
+    /// 2 MiB test-thread stacks when such a term is dropped.
+    fn drop(&mut self) {
+        if matches!(
+            self,
+            Term::Var(_) | Term::Constant(_) | Term::Error | Term::Builtin(_)
+        ) {
+            return;
+        }
+        // `Term` implements `Drop`, so children cannot be moved out of
+        // an owned term; swap each child slot for an `Error` shell and
+        // queue the extracted child instead.
+        fn take_children(term: &mut Term, work: &mut Vec<Term>) {
+            match term {
+                Term::Delay(inner) | Term::Force(inner) => {
+                    work.push(*std::mem::replace(inner, Box::new(Term::Error)))
+                }
+                Term::Lam { body, .. } => {
+                    work.push(*std::mem::replace(body, Box::new(Term::Error)))
+                }
+                Term::Apply(f, a) => {
+                    let f = std::mem::replace(f, Box::new(Term::Error));
+                    let a = std::mem::replace(a, Box::new(Term::Error));
+                    work.push(*f);
+                    work.push(*a);
+                }
+                Term::Constr { fields, .. } => work.extend(std::mem::take(fields)),
+                Term::Case {
+                    scrutinee,
+                    branches,
+                } => {
+                    work.push(*std::mem::replace(scrutinee, Box::new(Term::Error)));
+                    work.extend(std::mem::take(branches));
+                }
+                _ => {}
+            }
+        }
+        let mut work: Vec<Term> = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut term) = work.pop() {
+            take_children(&mut term, &mut work);
+        }
+    }
+}
+
 /// Alpha-equivalence check for UPLC terms (ignoring binder names and version headers).
 pub fn alpha_eq_term(a: &Term, b: &Term) -> bool {
     let mut env_a = Vec::new();
