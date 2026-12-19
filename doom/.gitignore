@@ -1,0 +1,6 @@
+assets/*.wad
+build/
+*.wasm
+*.flat
+doom_ref
+*.ppm

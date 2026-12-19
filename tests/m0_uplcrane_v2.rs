@@ -83,6 +83,41 @@ fn extended_ids_names_arity_and_flat_round_trip() {
 }
 
 #[test]
+fn cabol_m0b_flat_tag127_exact_bytes_symmetry() {
+    // CABOL M0B emitted bytes for Program 1.0.0 (Builtin ...):
+    // varuints 01 00 00, term tag 0111, builtin tag 1111111 (=127 escape),
+    // then ext_id as bitstream LEB128 varuint (7-bit chunks, MSB cont.),
+    // then 0*1 filler to byte boundary. No byte alignment before ext_id.
+    for (bytes, builtin, ext) in [
+        (
+            [0x01u8, 0x00, 0x00, 0x7f, 0xe0, 0x01],
+            Builtin::MemLoadI8,
+            0u32,
+        ),
+        (
+            [0x01u8, 0x00, 0x00, 0x7f, 0xe3, 0xc1],
+            Builtin::FixedDiv16,
+            30u32,
+        ),
+    ] {
+        assert_eq!(builtin.ext_id(), Some(ext));
+        let prog = Program {
+            version: Version(1, 0, 0),
+            term: Term::Builtin(builtin),
+        };
+        let decoded = decode_program(&bytes).expect("CABOL bytes decode in uplcrane-v2");
+        assert_eq!(decoded, prog, "decode {bytes:02x?}");
+        assert_eq!(
+            encode_program(&prog),
+            bytes.to_vec(),
+            "uplcrane-v2 encodes CABOL-exact bytes {bytes:02x?}"
+        );
+        let ast = decode_flat_ast(&bytes).expect("flat_ast decode CABOL bytes");
+        assert_eq!(ast.to_term(0), Term::Builtin(builtin), "flat_ast {bytes:02x?}");
+    }
+}
+
+#[test]
 fn standard_tags_0_to_126_untouched() {
     for tag in 0u8..=126 {
         let b = Builtin::from_flat_tag(tag).expect("standard tag");
