@@ -1,0 +1,14 @@
+[package]
+name = "doom-host"
+version = "0.1.0"
+edition = "2024"
+description = "doom-host runner: PureDOOM guest (wasm2uplc .flat) on uplcrane Lazy Tier-2"
+
+[[bin]]
+name = "doom-host"
+path = "src/main.rs"
+
+[dependencies]
+uplcrane = { path = ".." }
+libc = "0.2"
+sha2 = "0.10"

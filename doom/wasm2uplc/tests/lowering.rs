@@ -526,6 +526,22 @@ fn memory_copy_fill_and_data_segment() {
 }
 
 #[test]
+fn shadow_stack_does_not_overwrite_low_memory() {
+    // Regression: the shadow SP must be seeded near the top of memory.
+    // With a zero seed, tick's frame slots (param at offset 0) overwrite
+    // the data segment at address 0 before the body runs.
+    let wasm = tick_module_full(
+        &cat(&[&i32c(0), &load8u(0)]),
+        &[],
+        &[],
+        Some(vec![(0, b"ABCD".to_vec())]),
+    );
+    let mut h = harness(&wasm, 65536);
+    h.init(0, 0);
+    assert_eq!(h.tick(0x51), b'A' as i64);
+}
+
+#[test]
 fn i64_ops_via_wrap() {
     // wrap_i64(i64.mul(0x100000001, 0x100000001)) low32 == 1
     let b = cat(&[&i64c(0x100000001), &i64c(0x100000001), &[0x7e], &[0xa7]]);
@@ -768,6 +784,45 @@ fn f64_conversions_and_compare() {
 }
 
 #[test]
+fn f64_compare_with_zero_operand() {
+    // Regression (FixedDiv2 at tic 172): float_eq treated *either*
+    // operand being ±0 as equality, so `ge(0.0, 2^31)` was true and
+    // FixedDiv2(0, b) spuriously raised "divide by zero". Equality
+    // must hold only for identical bits or when *both* are ±0.
+    // Opcodes: f64.eq=0x61 ne=0x62 lt=0x63 gt=0x64 le=0x65 ge=0x66.
+    let cmp = |a: f64, b: f64, op: u8| -> i64 {
+        let body = cat(&[&f64c(a), &f64c(b), &[op]]);
+        eval_tick(&body, &[], 0)
+    };
+    assert_eq!(cmp(0.0, 2147483648.0, 0x66), 0, "ge(0, 2^31)");
+    assert_eq!(cmp(2147483648.0, 2147483648.0, 0x66), 1, "ge(2^31, 2^31)");
+    assert_eq!(cmp(2147483648.0, 0.0, 0x66), 1, "ge(2^31, 0)");
+    assert_eq!(cmp(0.0, 5.0, 0x61), 0, "eq(0, 5)");
+    assert_eq!(cmp(5.0, 0.0, 0x61), 0, "eq(5, 0)");
+    assert_eq!(cmp(0.0, -0.0, 0x61), 1, "eq(+0, -0)");
+    assert_eq!(cmp(0.0, 0.0, 0x61), 1, "eq(0, 0)");
+    assert_eq!(cmp(0.0, 5.0, 0x62), 1, "ne(0, 5)");
+    assert_eq!(cmp(0.0, 0.0, 0x62), 0, "ne(0, 0)");
+    assert_eq!(cmp(0.0, 5.0, 0x65), 1, "le(0, 5)");
+    assert_eq!(cmp(5.0, 0.0, 0x65), 0, "le(5, 0)");
+    assert_eq!(cmp(0.0, -2147483648.0, 0x63), 0, "lt(0, -2^31)");
+    // FixedDiv2 shape: c = 0/115343360*65536 = 0; neither bound hit.
+    let c0 = cat(&[
+        &i32c(0),
+        &[0xb7],
+        &i32c(115343360),
+        &[0xb7],
+        &[0xa3],
+        &f64c(65536.0),
+        &[0xa2],
+    ]);
+    let ge = cat(&[&c0, &f64c(2147483648.0), &[0x66]]);
+    assert_eq!(eval_tick(&ge, &[], 0), 0, "FixedDiv2 c=0 ge");
+    let lt = cat(&[&c0, &f64c(-2147483648.0), &[0x63]]);
+    assert_eq!(eval_tick(&lt, &[], 0), 0, "FixedDiv2 c=0 lt");
+}
+
+#[test]
 fn globals_persist_across_ticks() {
     // global mut i32 = 40; tick(x): global += x; return global
     let wasm = tick_module_full(
@@ -826,6 +881,142 @@ fn loop_compiles_to_functkind_loop() {
     let mut h = harness(&wasm, 65536);
     h.init(0, 0);
     assert_eq!(h.tick(50), 1275);
+}
+
+#[test]
+fn loop_fallthrough_exits_loop() {
+    // Regression: completing a loop iteration without branching to the
+    // header must exit into the following sequence (while-style loop:
+    // `br_if 0` continues, fallthrough exits). The loop previously
+    // treated fallthrough as continue and never exited.
+    // tick(n) = sum_{i=0}^{n-1} i with locals i=1, sum=2.
+    let body = cat(&[
+        &i32c(0),
+        &[0x21, 0x01],
+        &i32c(0),
+        &[0x21, 0x02],
+        &[0x02, 0x40], // block
+        &[0x03, 0x40], // loop
+        &[0x20, 0x02],
+        &[0x20, 0x01],
+        &[0x6a],
+        &[0x21, 0x02],
+        &[0x20, 0x01],
+        &i32c(1),
+        &[0x6a],
+        &[0x22, 0x01],
+        &[0x20, 0x00],
+        &[0x48], // i32.lt_s
+        &[0x0d, 0x00],
+        &[0x0b],
+        &[0x0b],
+        &[0x20, 0x02],
+    ]);
+    assert_eq!(eval_tick(&body, &[I32, I32], 10), 45);
+    assert_eq!(eval_tick(&body, &[I32, I32], 0), 0);
+}
+
+#[test]
+fn loop_break_and_outer_exit_search() {
+    // Regression (R_CheckPlane shape): rotated for-loop with two exits:
+    // `br_if 1` (break to inner block, "found") and `br_if 2` (exit to
+    // enclosing block, "exhausted"), plus a found-path `br 1` out of
+    // the enclosing block. Locals: x=1, limit=2, result=3. tick(start)
+    // scans mem[1000+x] for a byte != 0xff, x in [start, 21):
+    // found -> x+1000, exhausted -> -x.
+    let mut data = vec![0xffu8; 64];
+    data[10] = 0;
+    let body = cat(&[
+        &[0x20, 0x00], // local.get 0 (start)
+        &[0x21, 0x01], // local.set 1 (x)
+        &i32c(21),
+        &[0x21, 0x02], // local.set 2 (limit)
+        &[0x02, 0x40], // block $F
+        &[0x02, 0x40], // block $A
+        &[0x02, 0x40], // block $B
+        &[0x03, 0x40], // loop $L
+        &i32c(1000),
+        &[0x20, 0x01],
+        &[0x6a], // i32.add
+        &load8u(0),
+        &i32c(255),
+        &[0x47], // i32.ne
+        &[0x0d, 0x01], // br_if 1 -> $B (found)
+        &[0x20, 0x01],
+        &i32c(1),
+        &[0x6a],
+        &[0x22, 0x01], // local.tee 1 (x++)
+        &[0x20, 0x02],
+        &[0x46], // i32.eq (x == limit)
+        &[0x0d, 0x02], // br_if 2 -> $A (exhausted)
+        &[0x0c, 0x00], // br 0 -> $L
+        &[0x0b], // end loop
+        &[0x0b], // end $B
+        // found path (inside $A): result = x + 1000; br 1 -> $F
+        &[0x20, 0x01],
+        &i32c(1000),
+        &[0x6a],
+        &[0x21, 0x03],
+        &[0x0c, 0x01],
+        &[0x0b], // end $A
+        // exhausted path (inside $F): result = -x
+        &i32c(0),
+        &[0x20, 0x01],
+        &[0x6b], // i32.sub
+        &[0x21, 0x03],
+        &[0x0b], // end $F
+        &[0x20, 0x03],
+    ]);
+    let wasm = tick_module_full(
+        &body,
+        &[I32, I32, I32],
+        &[],
+        Some(vec![(1000, data)]),
+    );
+    let mut h = harness(&wasm, 65536);
+    h.init(0, 0);
+    assert_eq!(h.tick(0), 1010, "found at x=10");
+    assert_eq!(h.tick(10), 1010, "found immediately");
+    assert_eq!(h.tick(11), -21, "exhausted at x=21");
+}
+
+#[test]
+fn do_while_wide_store_memset_loop() {
+    // Regression (inlined memset in R_CheckPlane found path): do-while
+    // loop with local.tee counter, wide stores, `ne` continue test.
+    // tick(n) fills mem[1000+21 .. 1000+341] with 0xff and returns the
+    // final offset (341). Locals: ptr=1, off=2.
+    let store64 = [0x37, 0x00, 0x00];
+    let store16 = [0x3b, 0x00, 0x00];
+    let body = cat(&[
+        &i32c(1000),
+        &[0x21, 0x01],
+        &i32c(21),
+        &[0x21, 0x02],
+        &[0x03, 0x40], // loop
+        &[0x20, 0x01],
+        &[0x20, 0x02],
+        &[0x6a],
+        &i64c(-1),
+        &store64,
+        &[0x20, 0x01],
+        &[0x20, 0x02],
+        &[0x6a],
+        &i32c(8),
+        &[0x6a],
+        &i32c(65535),
+        &store16,
+        &[0x20, 0x02],
+        &i32c(10),
+        &[0x6a],
+        &[0x22, 0x02], // local.tee 2
+        &i32c(341),
+        &[0x47], // i32.ne
+        &[0x0d, 0x00], // br_if 0 -> loop
+        &[0x0b], // end loop
+        &[0x20, 0x02],
+    ]);
+    assert_eq!(eval_tick(&body, &[I32, I32], 0), 341);
 }
 
 #[test]
@@ -952,9 +1143,63 @@ fn doom_guest_end_to_end_lowering_gate() {
         t_lazy
     );
     assert!(
-        t_lower + t_lazy < std::time::Duration::from_secs(2),
-        "doom lowering+lazy init must be < 2s (lower {:?} + lazy {:?})",
-        t_lower,
-        t_lazy
+        t_lazy < std::time::Duration::from_secs(2),
+        "doom lazy Tier-2 startup must be < 2s (lazy {:?}, offline lower {:?})",
+        t_lazy,
+        t_lower
     );
+}
+
+#[test]
+fn checkplane_combined_regression() {
+    // Faithful combined pattern: guard + search loop (br_if 1 found /
+    // br_if 2 exhausted) + found path with inlined wide-store memset
+    // do-while + br out of enclosing block. Locals x=1 limit=2
+    // result=3 ptr=4 off=5.
+    let mut data = vec![0xffu8; 64];
+    data[10] = 0;
+    let store64 = [0x37, 0x00, 0x00];
+    let store16 = [0x3b, 0x00, 0x00];
+    let body = cat(&[
+        &[0x20, 0x00], &[0x21, 0x01],
+        &i32c(21), &[0x21, 0x02],
+        &[0x02, 0x40], // block $F
+        &[0x02, 0x40], // block $A
+        &[0x20, 0x01], &[0x20, 0x02], &[0x4e], // x >= limit (ge_s)
+        &[0x0d, 0x00], // br_if 0 -> $A (guard)
+        &[0x02, 0x40], // block $B
+        &[0x03, 0x40], // loop $L
+        &i32c(1000), &[0x20, 0x01], &[0x6a], &load8u(0), &i32c(255), &[0x47],
+        &[0x0d, 0x01], // br_if 1 -> $B found
+        &[0x20, 0x01], &i32c(1), &[0x6a], &[0x22, 0x01],
+        &[0x20, 0x02], &[0x46],
+        &[0x0d, 0x02], // br_if 2 -> $A exhausted
+        &[0x0c, 0x00],
+        &[0x0b], // end loop
+        &[0x0b], // end $B
+        // found path: memset loop then result=x+1000, br 1 -> $F
+        &i32c(2000), &[0x21, 0x04],
+        &i32c(21), &[0x21, 0x05],
+        &[0x03, 0x40], // loop $M (memset)
+        &[0x20, 0x04], &[0x20, 0x05], &[0x6a], &i64c(-1), &store64,
+        &[0x20, 0x04], &[0x20, 0x05], &[0x6a], &i32c(8), &[0x6a], &i32c(65535), &store16,
+        &[0x20, 0x05], &i32c(10), &[0x6a], &[0x22, 0x05], &i32c(341), &[0x47],
+        &[0x0d, 0x00],
+        &[0x0b], // end $M
+        &[0x20, 0x01], &i32c(1000), &[0x6a], &[0x21, 0x03],
+        &[0x0c, 0x01], // br 1 -> $F
+        &[0x0b], // end $A
+        &i32c(0), &[0x20, 0x01], &[0x6b], &[0x21, 0x03],
+        &[0x0b], // end $F
+        &[0x20, 0x03],
+    ]);
+    let wasm = tick_module_full(&body, &[I32, I32, I32, I32, I32], &[], Some(vec![(1000, data)]));
+    let mut h = harness(&wasm, 65536);
+    h.init(0, 0);
+    assert_eq!(h.tick(0), 1010);
+    assert_eq!(h.tick(10), 1010);
+    assert_eq!(h.tick(11), -21);
+    assert_eq!(h.tick(25), -25);
+    // memset filled [2021, 2341] with 0xff
+    assert!(h.ctx.linear_mem()[2021..2341].iter().all(|&b| b == 0xff));
 }

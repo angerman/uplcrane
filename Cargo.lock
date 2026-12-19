@@ -310,6 +310,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "doom-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2",
+ "uplcrane",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

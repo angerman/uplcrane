@@ -398,10 +398,32 @@ impl<'m> Compiler<'m> {
                 let arg_vars: Vec<String> = (0..arity).map(|_| self.names.fresh()).collect();
                 let mut base_stack = stack.clone();
                 let inits = self.pop_n(&mut base_stack, carried)?;
-                let loop_exit = Exit::Loop {
-                    self_var: self_var.clone(),
-                    carried,
-                    packed,
+                // Fallthrough (completing an iteration without branching
+                // to the header) exits the loop into the following
+                // sequence; only an explicit branch to the loop label
+                // continues. Compile the rest first and use it as the
+                // fallthrough exit, mirroring `Block` below/above.
+                let rvars: Vec<String> = (0..nr).map(|_| self.names.fresh()).collect();
+                let mut rest_stack = base_stack.clone();
+                for v in &rvars {
+                    rest_stack.push(var(v));
+                }
+                let rest_term = self.seq(rest, labels, rest_stack, exit)?;
+                let use_inline = self.reserve_inline(labels, &rest_term, 1);
+                let loop_exit = if use_inline {
+                    Exit::Inline {
+                        params: rvars.clone(),
+                        term: Rc::new(rest_term.clone()),
+                    }
+                } else {
+                    Exit::Var {
+                        name: self.names.fresh(),
+                        arity: nr,
+                    }
+                };
+                let kont_var = match &loop_exit {
+                    Exit::Var { name, .. } => Some(name.clone()),
+                    _ => None,
                 };
                 let mut body_labels = labels.to_vec();
                 body_labels.push(Label::Loop {
@@ -445,10 +467,19 @@ impl<'m> Compiler<'m> {
                 } else {
                     inits
                 };
-                // A loop never falls through: code after it in this
-                // sequence is reachable only via enclosing-label exits,
-                // which were compiled as separate rest terms.
-                Ok(apps(app(comb, m_term), init_args))
+                let loop_term = apps(app(comb, m_term), init_args);
+                Ok(match kont_var {
+                    Some(kv) => {
+                        let kont_lam = if rvars.is_empty() {
+                            let d = self.names.fresh();
+                            lam(&d, rest_term)
+                        } else {
+                            lam_chain(&rvars, rest_term)
+                        };
+                        app(lam(&kv, loop_term), kont_lam)
+                    }
+                    None => loop_term,
+                })
             }
             Instr::If { ty, then, els } => {
                 let (np, nr) = self.block_sig(ty)?;
@@ -1644,6 +1675,13 @@ fn lower_module_inner(m: &Module, cfg: &LowerConfig) -> Result<Program> {
     }
     let sp_cell = mem_bytes as i64 - 8;
     let globals_base = sp_cell - ng * 8;
+    // Shadow-stack base: frames grow upward from here toward the
+    // globals at the top of memory. Seeding the SP cell with this
+    // base in `init_fn` keeps frames out of the guest's static data /
+    // wasm stack at low addresses (a zero seed overwrites them).
+    // Reserve a quarter of memory (capped at 16 MiB) for call depth.
+    let shadow_reserve = ((mem_bytes / 4).min(16 * 1024 * 1024) / 8 * 8) as i64;
+    let shadow_base = globals_base - shadow_reserve;
     // Global initial values (imports zero; defined evaluated in order).
     let mut global_values: Vec<i64> = Vec::with_capacity(m.globals.len());
     for g in &m.globals {
@@ -1713,6 +1751,8 @@ fn lower_module_inner(m: &Module, cfg: &LowerConfig) -> Result<Program> {
     let init_fn = {
         let arg = c.names.fresh();
         let mut effects: Vec<Term> = Vec::new();
+        // Seed the shadow SP before any guest code runs (see shadow_base).
+        effects.push(b2(Builtin::MemStore64, int(sp_cell), int(shadow_base)));
         for (i, g) in m.globals.iter().enumerate() {
             effects.push(c.slot_store(
                 g.ty,

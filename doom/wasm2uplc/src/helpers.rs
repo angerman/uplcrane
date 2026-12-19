@@ -430,13 +430,10 @@ pub fn cmp_u64(op: &str, a: Term, b: Term) -> Term {
 /// (+0/-0 compare equal; NaNs never equal).
 fn float_eq(mag_mod: Term, a: Term, b: Term) -> Term {
     // mag_mod is 2^63 (f64) or 2^31 (f32): mod(x, mag_mod)==0 iff x is ±0.
+    // Equal iff bit patterns match, or *both* operands are ±0 (+0==-0).
     let is_zero = |x: Term| eq_int(mod_floor(x, mag_mod.clone()), int(0));
-    b2(
-        Builtin::EqualsInteger,
-        a.clone(),
-        b.clone(),
-    )
-    .pipe_or(is_zero(a), is_zero(b))
+    let both_zero = ifte(is_zero(a.clone()), is_zero(b.clone()), boolean(false));
+    b2(Builtin::EqualsInteger, a, b).pipe_or(both_zero, boolean(false))
 }
 
 trait PipeOr {

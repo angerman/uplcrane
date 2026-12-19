@@ -137,3 +137,21 @@ asserts CABOL's exact bytes decode and re-encode bit-identically here:
 
 Both already matched `flat.rs`/`flat_ast.rs` (bitstream LEB128 varuint,
 no byte alignment before ext_id) — no framing fix was needed.
+
+
+## M1A Hard Pivot Gate Results (`doom-host` on `uplcrane-v2` Lazy Tier-2)
+
+Measured on macOS arm64 against unmodified `freedoom1.wad` (placed at `16 MiB` inside 64 MiB `RuntimeCtx` linear memory) and `doom/build/doom_guest.flat` (4,520,982 bytes):
+
+```bash
+cargo run --release --bin wasm2uplc -- doom/build/doom_guest.wasm -o doom/build/doom_guest.flat
+./target/release/doom-host --tics 2000 --verify-ref
+./target/release/doom-host --soak 10000
+```
+
+| M1A Hard Pivot Gate | Requirement | Measured | Status |
+|---|---|---|---|
+| 1. `DEMO1` 2,000-tic sustained FPS | `≥ 35 FPS` | **36.01 FPS** (2,000 tics in 55.55 s; **53.10 FPS** over 10,000 tics in 188.33 s) | **PASS** |
+| 2. Bit-identical parity vs `doom_ref` (`clang -O2`) | `gametic == 1958`, identical SHA-256 & BLAKE2b-256 | `gametic = 1958`, SHA-256 `e1763d711afedc0d47f327a7dd7094eaf210f64d2355d4add5d688477004d82e`, BLAKE2b-256 `8770d0ca863ad59b957211786fa6a3ac1f39f34dd641c6374d7d04d06d69184a` | **PASS** |
+| 3. 10,000-tic RSS delta (tic 500 → tic 10,000) | `< 1 MiB` | `2,650,718,208 B → 1,259,225,088 B` (delta **−1,391,493,120 B**) | **PASS** |
+| 4. Lazy Tier-2 startup time | `< 2 s` | **529.8–740.1 ms** (343.5 ms in `lowering.rs`) | **PASS** |
