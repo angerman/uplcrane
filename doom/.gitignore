@@ -4,3 +4,5 @@ build/
 *.flat
 doom_ref
 *.ppm
+web/*.wad
+web/*.wad.gz

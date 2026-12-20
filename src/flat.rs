@@ -353,21 +353,29 @@ impl BitWriter {
 /// decoding recurses along let/Apply chains that generated programs nest
 /// thousands deep, overflowing default 2 MiB test-thread stacks.
 pub fn decode_program(bytes: &[u8]) -> Result<Program, FlatError> {
-    const STACK_BYTES: usize = 64 * 1024 * 1024;
-    std::thread::scope(|scope| {
-        match std::thread::Builder::new()
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || decode_program_inner(bytes))
-        {
-            Ok(handle) => match handle.join() {
-                Ok(result) => result,
-                Err(panic) => std::panic::resume_unwind(panic),
-            },
-            Err(e) => Err(FlatError::new(format!(
-                "cannot spawn decode thread: {e}"
-            ))),
-        }
-    })
+    // wasm32 has no threads; the host links a large stack instead.
+    #[cfg(target_arch = "wasm32")]
+    {
+        return decode_program_inner(bytes);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const STACK_BYTES: usize = 64 * 1024 * 1024;
+        return std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || decode_program_inner(bytes))
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(e) => Err(FlatError::new(format!(
+                    "cannot spawn decode thread: {e}"
+                ))),
+            }
+        });
+    }
 }
 
 fn decode_program_inner(bytes: &[u8]) -> Result<Program, FlatError> {

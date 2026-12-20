@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<link rel="icon" href="data:,">
+<title>DOOM — UPLC&rarr;WASM JIT (uplcrane)</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #000; color: #d8d8d8;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    overscroll-behavior: none; touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #wrap { position: fixed; inset: 0; height: 100dvh; width: 100vw; }
+  canvas#gl {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    display: block; background: #000;
+  }
+  #status {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    text-align: center; font-size: 14px; line-height: 1.5; max-width: 86vw;
+    color: #ffb000; pointer-events: none; white-space: pre-wrap;
+  }
+  #hudToggle {
+    position: absolute; top: max(10px, env(safe-area-inset-top)); right: 12px;
+    z-index: 30; background: rgba(12,12,12,.72); color: #d8d8d8;
+    border: 1px solid #3a3a3a; border-radius: 6px; padding: 6px 10px;
+    font: inherit; font-size: 12px; cursor: pointer;
+  }
+  #hud {
+    position: absolute; top: calc(max(10px, env(safe-area-inset-top)) + 38px); right: 12px;
+    z-index: 29; background: rgba(10,10,10,.82); border: 1px solid #333;
+    border-radius: 8px; padding: 10px 12px; font-size: 11.5px; line-height: 1.65;
+    max-width: min(92vw, 340px); display: none;
+  }
+  #hud.open { display: block; }
+  #hud .k { color: #8a8a8a; }
+  #hud .v { color: #ffb000; word-break: break-all; }
+  #hud a { color: #7db8ff; }
+  #hud button {
+    background: #1c1c1c; color: #eee; border: 1px solid #444; border-radius: 5px;
+    font: inherit; font-size: 11.5px; padding: 4px 8px; margin: 2px 2px 2px 0; cursor: pointer;
+  }
+  #hud button:hover { background: #2a2a2a; }
+  #hud label { margin-right: 8px; }
+  #touch {
+    position: absolute; inset: auto 0 0 0; z-index: 20; display: none;
+    justify-content: space-between; align-items: flex-end;
+    padding: 0 14px calc(10px + env(safe-area-inset-bottom)) 14px;
+    pointer-events: none;
+  }
+  #touch.on { display: flex; }
+  .cluster { pointer-events: none; display: grid; gap: 8px; }
+  #dpad { grid-template-columns: 52px 52px 52px; grid-template-rows: 52px 52px 52px; }
+  #actions { grid-template-columns: 62px 62px; }
+  .tbtn {
+    pointer-events: auto; touch-action: none;
+    background: rgba(20,20,20,.55); color: #eee; border: 1.5px solid rgba(255,255,255,.45);
+    border-radius: 50%; font: inherit; font-size: 12px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; text-align: center;
+  }
+  .tbtn.active { background: rgba(255,176,0,.55); border-color: #ffb000; color: #000; }
+  .tbtn.wide { border-radius: 14px; height: 44px; }
+  #dpad .tbtn { width: 52px; height: 52px; }
+  #actions .tbtn { width: 62px; height: 62px; }
+  #actions .tbtn.small { width: 52px; height: 52px; font-size: 11px; }
+  #wpnRow { display: flex; gap: 6px; pointer-events: none; }
+  #wpnRow .tbtn { width: 36px; height: 36px; border-radius: 10px; font-size: 12px; }
+  .spacer { visibility: hidden; }
+  @media (orientation: portrait) {
+    #dpad { grid-template-columns: 56px 56px 56px; grid-template-rows: 56px 56px; }
+    #dpad .tbtn { width: 56px; height: 56px; }
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="gl"></canvas>
+  <div id="status">loading&hellip;</div>
+
+  <button id="hudToggle" type="button" title="Show/hide info">HUD</button>
+  <div id="hud">
+    <div><span class="k">.flat SHA-256</span><br><span class="v" id="hFlatSha">—</span></div>
+    <div><span class="k">UPLC&rarr;WASM compile</span> <span class="v" id="hCompileMs">—</span></div>
+    <div><span class="k">Browser JIT (WebAssembly.compile)</span> <span class="v" id="hJitMs">—</span></div>
+    <div><span class="k">FPS</span> <span class="v" id="hFps">—</span> &nbsp;<span class="k">tics</span> <span class="v" id="hTics">0</span></div>
+    <div><span class="k">framebuffer SHA-256</span><br><span class="v" id="hFbSha">—</span></div>
+    <div style="margin-top:6px">
+      <label><input type="checkbox" id="optUncapped"> uncapped FPS</label>
+      <label><input type="checkbox" id="optScan"> CRT scanlines</label>
+    </div>
+    <div style="margin-top:4px">
+      <button type="button" id="btnVerify">Verify DEMO1 (2000 tics)</button>
+      <button type="button" id="btnTouch">Touch controls</button>
+      <span class="v" id="hVerify"></span>
+    </div>
+    <div style="margin-top:6px">
+      <a href="https://doom.uplc.dev" target="_blank" rel="noopener">doom.uplc.dev</a> ·
+      Brought to you by <a href="https://x.com/angerman" target="_blank" rel="noopener">@angerman</a>
+    </div>
+    <div class="k" style="margin-top:6px">
+      WASD/arrows move · Ctrl/F/click fire · E/Space use · Shift run ·
+      1–7 weapons · Esc menu · Enter select · Tab/M automap · drop a .wad to swap
+    </div>
+  </div>
+
+  <div id="touch">
+    <div class="cluster" id="dpad">
+      <span class="spacer"></span>
+      <button type="button" class="tbtn" data-codes="173,105" aria-label="Forward">▲</button>
+      <span class="spacer"></span>
+      <button type="button" class="tbtn" data-codes="172" aria-label="Left">◀</button>
+      <button type="button" class="tbtn" data-codes="175,116" aria-label="Back">▼</button>
+      <button type="button" class="tbtn" data-codes="174" aria-label="Right">▶</button>
+    </div>
+    <div>
+      <div id="wpnRow">
+        <button type="button" class="tbtn" data-codes="49">1</button>
+        <button type="button" class="tbtn" data-codes="50">2</button>
+        <button type="button" class="tbtn" data-codes="51">3</button>
+        <button type="button" class="tbtn" data-codes="52">4</button>
+        <button type="button" class="tbtn" data-codes="53">5</button>
+        <button type="button" class="tbtn" data-codes="54">6</button>
+        <button type="button" class="tbtn" data-codes="55">7</button>
+      </div>
+      <div class="cluster" id="actions" style="margin-top:8px">
+        <button type="button" class="tbtn small" data-codes="182">RUN</button>
+        <button type="button" class="tbtn" data-codes="157">FIRE</button>
+        <button type="button" class="tbtn small" data-codes="27">ESC</button>
+        <button type="button" class="tbtn" data-codes="32">USE</button>
+        <button type="button" class="tbtn small" data-codes="9">MAP</button>
+        <button type="button" class="tbtn small" data-codes="13">ENT</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script type="module" src="player.js"></script>
+</body>
+</html>

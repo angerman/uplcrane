@@ -1704,21 +1704,29 @@ fn lower_program_on_large_stack(
     prog: &Program,
     keep_readback: bool,
 ) -> Result<IrModule, EvalError> {
-    const STACK_BYTES: usize = 64 * 1024 * 1024;
-    std::thread::scope(|scope| {
-        match std::thread::Builder::new()
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || lower_program_impl(prog, keep_readback))
-        {
-            Ok(handle) => match handle.join() {
-                Ok(result) => result,
-                Err(panic) => std::panic::resume_unwind(panic),
-            },
-            Err(e) => Err(EvalError::TypeError(format!(
-                "cannot spawn IR lowering thread: {e}"
-            ))),
-        }
-    })
+    // wasm32 has no threads; the host links a large stack instead.
+    #[cfg(target_arch = "wasm32")]
+    {
+        return lower_program_impl(prog, keep_readback);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const STACK_BYTES: usize = 64 * 1024 * 1024;
+        return std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || lower_program_impl(prog, keep_readback))
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(e) => Err(EvalError::TypeError(format!(
+                    "cannot spawn IR lowering thread: {e}"
+                ))),
+            }
+        });
+    }
 }
 
 fn lower_program_impl(prog: &Program, keep_readback: bool) -> Result<IrModule, EvalError> {

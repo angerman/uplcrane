@@ -220,6 +220,8 @@ impl Host {
     }
 
     /// Copy of the 320x200 RGBA framebuffer at `fb_ptr`.
+    pub fn linear_mem_snapshot(&self) -> Vec<u8> { self.ctx.linear_mem().to_vec() }
+
     pub fn framebuffer_at(&self, fb_ptr: usize) -> Option<Vec<u8>> {
         self.ctx
             .linear_mem()
