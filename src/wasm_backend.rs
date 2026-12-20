@@ -46,13 +46,21 @@
 //! `fb_info() -> (fb_ptr, gametic)`, `run_entry() -> i64`,
 //! `arena_reset()`, `arena_watermark() -> i32`, `key_down(code)`,
 //! `key_up(code)`, `key_mask() -> i32`, `last_error() -> i32`,
-//! `sound_ptr() -> i32`.
+//! `sound_ptr() -> i32`, `init_net(wad_ptr, wad_len, cfg) -> i32`,
+//! `net_tick(tic, p0_cmd, p1_cmd) -> i32`.
 //! `init` evaluates the entry, expects `Constr 0 [init, tick, fb_info,
-//! key_down?, key_up?, sound_ptr?]` (extra fields optional), saves the
-//! arena watermark, then calls `init(Constr 0 [wad_ptr, wad_len])`.
+//! key_down?, key_up?, sound_ptr?, init_net?, net_tick?]`
+//! (extra fields optional), saves the arena watermark, then calls
+//! `init(Constr 0 [wad_ptr, wad_len])`.
 //! `sound_ptr()` applies the optional field-5 closure to unit and
 //! returns its fixnum payload (a guest linear-memory offset); entries
 //! without that field (or with it 0) return 0 without trapping.
+//! `init_net`/`net_tick()` apply the optional field-6/7 curried
+//! closures to their three fixnum arguments in order; `net_tick` returns
+//! the result fixnum payload. Entries without those fields (or with
+//! them 0) are a graceful no-op returning 0. `init_net` may be
+//! called instead of `init`: it installs the entry roots first when
+//! `init` has not run yet.
 
 use std::collections::HashMap;
 
@@ -767,6 +775,7 @@ struct TyIdx {
     i32_ret: u32,       // (i32) -> i32  (tick/key)
     init_ty: u32,       // (i32,i32) -> i32
     unit_i64: u32,      // () -> i64     (run_entry / arena_watermark is i32...)
+    net_ty: u32,        // (i32,i32,i32) -> i32 (init_net/net_tick)
 }
 
 const MAX_MAG_LIMBS: usize = 64; // 2048-bit bigint cap in generated helpers
@@ -2710,6 +2719,8 @@ const KEYDOWN_G: u32 = 8;
 const KEYUP_G: u32 = 9;
 const KEYMASK_G: u32 = 10;
 const SOUND_G: u32 = 11;
+const INITNET_G: u32 = 12;
+const NETTICK_G: u32 = 13;
 
 fn memarg(align: u32) -> wasm_encoder::MemArg {
     wasm_encoder::MemArg {
@@ -10858,6 +10869,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         i32_ret: next_ty_after_loops + 9,
         init_ty: next_ty_after_loops + 10,
         unit_i64: next_ty_after_loops + 11,
+        net_ty: next_ty_after_loops + 15,
     };
     let ty_void = next_ty_after_loops + 12;
     let ty_i32_unit = next_ty_after_loops + 13;
@@ -10895,6 +10907,9 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
     type_sec.ty().function(vec![], vec![]); // void
     type_sec.ty().function(vec![], vec![ValType::I32]); // i32_unit
     type_sec.ty().function(vec![ValType::I64; 4], vec![ValType::I64]); // cbor_head
+    type_sec
+        .ty()
+        .function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]); // net_ty
 
     // ---- function section ----
     let mut func_sec = FunctionSection::new();
@@ -10965,7 +10980,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         func_sec.function(match b.arity() { 1 => TY_DELAY, 2 => TY_CLOSURE, _ => unreachable!() });
     }
     // exports: run_entry, init, tick, fb_info, arena_reset, arena_watermark,
-    // key_down, key_up, key_mask, last_error, sound_ptr
+    // key_down, key_up, key_mask, last_error, sound_ptr, init_net, net_tick
     let export_tys: Vec<u32> = vec![
         tys.unit_i64,
         tys.init_ty,
@@ -10978,6 +10993,8 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         ty_i32_unit,
         ty_i32_unit,
         ty_i32_unit,
+        tys.net_ty,
+        tys.net_ty,
     ];
     for t in &export_tys {
         func_sec.function(*t);
@@ -11018,6 +11035,8 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         0,                 // KEYUP_G
         0,                 // KEYMASK_G
         0,                 // SOUND_G
+        0,                 // INITNET_G
+        0,                 // NETTICK_G
     ];
     for v in &gvals {
         glob_sec.global(
@@ -11045,6 +11064,8 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         "key_mask",
         "last_error",
         "sound_ptr",
+        "init_net",
+        "net_tick",
     ];
     for (i, n) in exp_names.iter().enumerate() {
         exp_sec.export(n, ExportKind::Func, exp_idx(i as u32));
@@ -11180,6 +11201,13 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
     code_sec.function(&export_key_mask().finish());
     code_sec.function(&export_last_error().finish());
     code_sec.function(&export_sound_ptr(helpers.apply_slow).finish());
+    code_sec.function(&export_init_net(
+        entry_wasm,
+        helpers.trap,
+        helpers.apply_slow,
+        helpers.alloc,
+    ).finish());
+    code_sec.function(&export_net_tick(helpers.trap, helpers.apply_slow).finish());
 
     // ---- data ----
     let mut data_sec = wasm_encoder::DataSection::new();
@@ -11248,22 +11276,20 @@ fn export_run_entry(entry_wasm: u32) -> FB {
     f
 }
 
-fn export_init(
+/// Evaluate the entry and install every root global (fields 0..=7 of
+/// the root `Constr 0`, each only when the field count covers it),
+/// then snapshot the arena watermark. Shared by `export_init`
+/// (unconditional) and `export_init_net` (only when `init` has not
+/// run yet, i.e. ROOT_G is still 0).
+fn emit_install_entry(
+    f: &mut FB,
     entry_wasm: u32,
     trap_idx: u32,
-    apply_slow_idx: u32,
-    alloc_idx: u32,
-) -> FB {
-    // (wad_ptr i32, wad_len i32) -> i32
-    // locals 0,1 params(i32); i64 temps 2..10
-    let mut f = FB::new(vec![(9, ValType::I64)]);
-    let root = 2u32;
-    let obj = 3u32;
-    let flen = 4u32;
-    let args_obj = 5u32;
-    let args_val = 6u32;
-    let fv = 7u32;
-    let tmp = 8u32;
+    root: u32,
+    obj: u32,
+    flen: u32,
+    _tmp: u32,
+) {
     f.i64_const(0);
     f.call(entry_wasm);
     f.local_set(root);
@@ -11280,55 +11306,88 @@ fn export_init(
     f.i64_const(-7);
     f.i64_add();
     f.local_set(obj);
-    h_load64(&mut f, obj, 0);
+    h_load64(f, obj, 0);
     f.i64_const(HEAP_CONSTR as i64);
     f.i64_eq();
     f.if_(BlockType::Empty);
     f.else_();
-    exp_trap_call(&mut f, trap_idx, E_TYPE);
+    exp_trap_call(f, trap_idx, E_TYPE);
     f.end();
     f.else_();
-    exp_trap_call(&mut f, trap_idx, E_TYPE);
+    exp_trap_call(f, trap_idx, E_TYPE);
     f.end();
-    h_load64(&mut f, obj, 16);
+    h_load64(f, obj, 16);
     f.local_set(flen);
     f.local_get(flen);
     f.i64_const(3);
     f.i64_lt_s();
     f.if_(BlockType::Empty);
-    exp_trap_call(&mut f, trap_idx, E_TYPE);
+    exp_trap_call(f, trap_idx, E_TYPE);
     f.end();
-    h_load64(&mut f, obj, 24);
+    h_load64(f, obj, 24);
     f.global_set(INIT_G);
-    h_load64(&mut f, obj, 32);
+    h_load64(f, obj, 32);
     f.global_set(TICK_G);
-    h_load64(&mut f, obj, 40);
+    h_load64(f, obj, 40);
     f.global_set(FB_G);
     f.local_get(flen);
     f.i64_const(3);
     f.i64_gt_s();
     f.if_(BlockType::Empty);
-    h_load64(&mut f, obj, 48);
+    h_load64(f, obj, 48);
     f.global_set(KEYDOWN_G);
     f.end();
     f.local_get(flen);
     f.i64_const(4);
     f.i64_gt_s();
     f.if_(BlockType::Empty);
-    h_load64(&mut f, obj, 56);
+    h_load64(f, obj, 56);
     f.global_set(KEYUP_G);
     f.end();
     f.local_get(flen);
     f.i64_const(5);
     f.i64_gt_s();
     f.if_(BlockType::Empty);
-    h_load64(&mut f, obj, 64);
+    h_load64(f, obj, 64);
     f.global_set(SOUND_G);
     f.end();
-    // The retained roots are now installed. init's result is ignored,
-    // and guest stores cannot retain runtime heap pointers.
+    f.local_get(flen);
+    f.i64_const(6);
+    f.i64_gt_s();
+    f.if_(BlockType::Empty);
+    h_load64(f, obj, 72);
+    f.global_set(INITNET_G);
+    f.end();
+    f.local_get(flen);
+    f.i64_const(7);
+    f.i64_gt_s();
+    f.if_(BlockType::Empty);
+    h_load64(f, obj, 80);
+    f.global_set(NETTICK_G);
+    f.end();
+    // The retained roots are now installed. Callers ignore init's
+    // result, and guest stores cannot retain runtime heap pointers.
     f.global_get(BUMP_G);
     f.global_set(WATERMARK_G);
+}
+
+fn export_init(
+    entry_wasm: u32,
+    trap_idx: u32,
+    apply_slow_idx: u32,
+    alloc_idx: u32,
+) -> FB {
+    // (wad_ptr i32, wad_len i32) -> i32
+    // locals 0,1 params(i32); i64 temps 2..10
+    let mut f = FB::new(vec![(9, ValType::I64)]);
+    let root = 2u32;
+    let obj = 3u32;
+    let flen = 4u32;
+    let args_obj = 5u32;
+    let args_val = 6u32;
+    let fv = 7u32;
+    let tmp = 8u32;
+    emit_install_entry(&mut f, entry_wasm, trap_idx, root, obj, flen, tmp);
     // args = Constr 0 [fix(wad_ptr), fix(wad_len)]
     f.i64_const(40);
     f.call(alloc_idx);
@@ -11534,6 +11593,103 @@ fn export_sound_ptr(apply_slow_idx: u32) -> FB {
     f.i64_const(VAL_UNIT as i64);
     f.local_set(arg);
     exp_apply(&mut f, fv, arg, apply_slow_idx);
+    f.local_set(res);
+    f.global_get(WATERMARK_G);
+    f.global_set(BUMP_G);
+    f.local_get(res);
+    f.i64_const(1);
+    f.i64_shr_s();
+    f.i32_wrap_i64();
+    f.end();
+    f
+}
+
+fn export_init_net(
+    entry_wasm: u32,
+    trap_idx: u32,
+    apply_slow_idx: u32,
+    alloc_idx: u32,
+) -> FB {
+    // (wad_ptr i32, wad_len i32, packed_cfg i32) -> i32
+    // Standalone alternative to `init`: installs the entry roots
+    // first when `init` has not run (ROOT_G still 0), then applies
+    // the optional field-6 curried closure to the three fixnum
+    // arguments in order (mirroring export_net_tick).
+    // Entries without field 6 (or with it 0) return 0 as a no-op.
+    // locals 0,1,2 params(i32); i64 temps 3..
+    let mut f = FB::new(vec![(12, ValType::I64)]);
+    let root = 3u32;
+    let obj = 4u32;
+    let flen = 5u32;
+    let fv = 6u32;
+    let arg = 7u32;
+    let cur = 8u32;
+    let tmp = 9u32;
+    let _ = alloc_idx;
+    f.global_get(ROOT_G);
+    f.i64_const(0);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    emit_install_entry(&mut f, entry_wasm, trap_idx, root, obj, flen, tmp);
+    f.end();
+    f.global_get(INITNET_G);
+    f.local_set(fv);
+    f.local_get(fv);
+    f.i64_const(0);
+    f.i64_eq();
+    f.if_(BlockType::Result(ValType::I32));
+    f.i32_const(0);
+    f.else_();
+    f.local_get(fv);
+    f.local_set(cur);
+    for param in [0u32, 1u32, 2u32] {
+        f.local_get(param);
+        f.i64_extend_i32_s();
+        f.i64_const(1);
+        f.i64_shl();
+        f.local_set(arg);
+        exp_apply(&mut f, cur, arg, apply_slow_idx);
+        f.local_set(cur);
+    }
+    f.global_get(WATERMARK_G);
+    f.global_set(BUMP_G);
+    f.i32_const(0);
+    f.end();
+    f
+}
+
+fn export_net_tick(trap_idx: u32, apply_slow_idx: u32) -> FB {
+    let _ = trap_idx;
+    // (tic i32, p0_cmd i32, p1_cmd i32) -> i32 packed state
+    // Applies the optional field-7 curried closure to the three
+    // fixnum arguments in order and returns the result fixnum
+    // payload. Entries without field 7 (or with it 0) return 0.
+    // locals 0,1,2 params(i32); i64 temps 3..
+    let mut f = FB::new(vec![(5, ValType::I64)]);
+    let fv = 3u32;
+    let arg = 4u32;
+    let cur = 5u32;
+    let res = 6u32;
+    f.global_get(NETTICK_G);
+    f.local_set(fv);
+    f.local_get(fv);
+    f.i64_const(0);
+    f.i64_eq();
+    f.if_(BlockType::Result(ValType::I32));
+    f.i32_const(0);
+    f.else_();
+    f.local_get(fv);
+    f.local_set(cur);
+    for param in [0u32, 1u32, 2u32] {
+        f.local_get(param);
+        f.i64_extend_i32_s();
+        f.i64_const(1);
+        f.i64_shl();
+        f.local_set(arg);
+        exp_apply(&mut f, cur, arg, apply_slow_idx);
+        f.local_set(cur);
+    }
+    f.local_get(cur);
     f.local_set(res);
     f.global_get(WATERMARK_G);
     f.global_set(BUMP_G);

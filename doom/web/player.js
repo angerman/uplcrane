@@ -240,7 +240,8 @@ function pressKey(src, code) {
   const wasDown = s.size > 0;
   s.add(src);
   activeCodes.add(code);
-  if (!wasDown && guest) guest.key_down(code);
+  if (NET.active && code >= 49 && code <= 55) NET.pendingWeapon = code - 49;
+  if (!wasDown && guest && (!NET.active || code === 9)) guest.key_down(code);
 }
 function releaseKey(src, code) {
   const s = keySources.get(code);
@@ -248,7 +249,7 @@ function releaseKey(src, code) {
   if (s.size === 0) {
     keySources.delete(code);
     activeCodes.delete(code);
-    if (guest) guest.key_up(code);
+    if (guest && (!NET.active || code === 9)) guest.key_up(code);
   }
 }
 function releaseAllSourceKeys(src) {
@@ -265,6 +266,241 @@ function sendKey(code, down) {
 function isFormTarget(e) {
   const t = e.target;
   return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+}
+
+// ---------------- 2P lockstep Co-op / Deathmatch ----------------
+// Verified against PureDOOM.h G_BuildTiccmd: forwardmove[2]={25,50},
+// sidemove[2]={24,40}, angleturn[3]={640,1280,320}; key_left adds
+// angleturn, key_right subtracts (POSITIVE angleturn = turn LEFT, mouse
+// mousex subtracts), strafe-right adds sidemove; BT_ATTACK=1, BT_USE=2,
+// BT_CHANGE=4 with weapon index i (digit '1'+i) at <<BT_WEAPONSHIFT(3).
+const INPUT_DELAY = 3;
+const NET = {
+  active: false, starting: false, restoring: false,
+  pending: null,        // agreed cfg waiting for cached module/WAD
+  agreedMode: null,     // net_mode dictated by P0 via match_ready
+  waitTimer: 0,
+  slot: 0, mode: 'solo', cfg: 0,
+  netTic: 1, netSendTic: INPUT_DELAY + 1,
+  localCmds: new Map(), remoteCmds: new Map(),
+  hp: [100, 100], frags: [0, 0],
+  pendingWeapon: -1,
+  session: 0, stallStart: 0, lastResend: 0, lastRemoteTs: 0,
+  view: { active: false, mode: 'solo', slot: 0, netTic: 0, executed: 0, p0Hp: 100, p1Hp: 100, p0Frags: 0, p1Frags: 0, stalled: false },
+};
+window.__net = NET.view;
+function netView() {
+  const v = NET.view;
+  v.active = NET.active; v.mode = NET.mode; v.slot = NET.slot;
+  v.netTic = NET.netTic - 1; v.executed = NET.netTic - 1;
+  v.p0Hp = NET.hp[0]; v.p1Hp = NET.hp[1];
+  v.p0Frags = NET.frags[0]; v.p1Frags = NET.frags[1];
+  v.stalled = !!NET.stallStart;
+  v.localBuffered = NET.localCmds.size; v.remoteBuffered = NET.remoteCmds.size;
+}
+function packNetCmd(fwd, side, turnHi, btns) {
+  return ((fwd & 0xFF) | ((side & 0xFF) << 8) | ((turnHi & 0xFF) << 16) | ((btns & 0xFF) << 24)) | 0;
+}
+function clampInt8(v) { return Math.max(-50, Math.min(50, Math.round(v))); }
+function captureLocalCmd() {
+  const has = (...cs) => cs.some((c) => activeCodes.has(c));
+  const run = has(182);
+  let fwd = 0;
+  if (has(173, 105)) fwd += run ? 50 : 25;
+  if (has(175, 116)) fwd -= run ? 50 : 25;
+  let side = 0;
+  if (has(44)) side -= run ? 40 : 24;
+  if (has(46)) side += run ? 40 : 24;
+  // Turn: LEFT is positive angleturn in PureDOOM. Arrow/A-left, stick-left
+  // and swipe-left all funnel through codes 172 (KeyA maps there too).
+  let turnHi = 0;
+  const mag = run ? 5 : 2; // 1280>>8 fast, 640>>8 normal
+  const vt = (typeof virtTurnNow === 'function') ? virtTurnNow() : { left: false, right: false };
+  const left = has(172) || vt.left;
+  const right = has(174) || vt.right;
+  if (left && !right) turnHi = mag;
+  else if (right && !left) turnHi = -mag;
+  let btns = 0;
+  if (has(157)) btns |= 1; // BT_ATTACK
+  if (has(32)) btns |= 2;  // BT_USE
+  let wpn = NET.pendingWeapon;
+  NET.pendingWeapon = -1;
+  if (wpn < 0) for (let w = 49; w <= 55; w++) if (activeCodes.has(w)) { wpn = w - 49; break; }
+  if (wpn >= 0 && wpn <= 6) btns |= 4 | ((wpn & 7) << 3); // BT_CHANGE | i<<BT_WEAPONSHIFT
+  return packNetCmd(clampInt8(fwd), clampInt8(side), turnHi, btns);
+}
+function sendNetPkt(seq, cmd) {
+  if (!H.ws || H.ws.readyState !== 1) return;
+  try { H.ws.send(JSON.stringify({ type: 'net_pkt', seq, data: String(cmd | 0) })); } catch (_) { /* quiet */ }
+}
+function renderNetPill() {
+  const pill = $('netPill'), txt = $('netPillText'), sync = $('netSync');
+  if (!pill || !txt) return;
+  pill.classList.toggle('on', NET.active || !!NET.pending);
+  if (!NET.active && !NET.pending) { if (sync) sync.textContent = ''; return; }
+  const badge = (NET.mode === 'coop' || (NET.pending && !NET.pending.deathmatch)) ? 'CO-OP' : 'DM';
+  const s = 'P1 ' + NET.hp[0] + '♥ ' + NET.frags[0] + 'F | ' + badge + ' | P2 ' + NET.hp[1] + '♥ ' + NET.frags[1] + 'F';
+  if (txt.textContent !== s) txt.textContent = s;
+  if (sync) {
+    const stalled = NET.stallStart && (performance.now() - NET.stallStart > 500);
+    const t = stalled ? ' · Syncing P2…' : '';
+    if (sync.textContent !== t) sync.textContent = t;
+  }
+  netView();
+}
+function packedNetCfg(cfg) {
+  return ((cfg.slot & 3) | ((cfg.deathmatch ? 1 : 0) << 2) | ((cfg.skill & 7) << 3) |
+    ((cfg.episode & 15) << 6) | ((cfg.map & 15) << 10)) | 0;
+}
+function netGuestReady() {
+  return !!guestModule && !!wadBytes && !!guest && typeof guest.init_net === 'function' && typeof guest.net_tick === 'function';
+}
+function netCfgFor(mode) {
+  return {
+    slot: (H.player === 0 || H.player === 1) ? H.player : 0,
+    deathmatch: mode !== 'coop',
+    skill: 2, episode: 1, map: 1,
+  };
+}
+async function startNet(cfg) {
+  if (NET.active || NET.starting || NET.restoring) return false;
+  if (!netGuestReady()) { NET.pending = cfg; renderNetPill(); return false; }
+  if (NET.waitTimer) { clearTimeout(NET.waitTimer); NET.waitTimer = 0; }
+  NET.starting = true;
+  const session = ++NET.session;
+  try {
+    const inst = await WebAssembly.instantiate(guestModule, {});
+    if (session !== NET.session) return false;
+    const ex = inst.exports;
+    if (typeof ex.init_net !== 'function' || typeof ex.net_tick !== 'function') {
+      NET.pending = null; return false;
+    }
+    new Uint8Array(ex.memory.buffer).set(wadBytes, WAD_ADDR);
+    const packedCfg = packedNetCfg(cfg);
+    const ret = ex.init_net(WAD_ADDR, wadBytes.length, packedCfg);
+    if (ret !== 0) return false;
+    if (typeof ex.last_error === 'function' && ex.last_error() !== 0) return false;
+    guest = ex;
+    NET.pending = null;
+    NET.slot = cfg.slot; NET.cfg = packedCfg;
+    NET.mode = cfg.deathmatch ? 'deathmatch' : 'coop';
+    NET.netTic = 1; NET.netSendTic = INPUT_DELAY + 1;
+    NET.localCmds = new Map();
+    // NET.remoteCmds may already hold early peer packets: keep them.
+    NET.hp = [100, 100]; NET.frags = [0, 0];
+    NET.pendingWeapon = -1;
+    NET.stallStart = 0; NET.lastResend = 0; NET.lastRemoteTs = performance.now();
+    NET.active = true;
+    for (let t = 1; t <= INPUT_DELAY; t++) {
+      NET.localCmds.set(t, 0);
+      sendNetPkt(t, 0);
+    }
+    if (hudEl) hudEl.classList.remove('open');
+    renderNetPill(); netView();
+    if (typeof setHydraStatus === 'function') setHydraStatus('2P ' + (NET.mode === 'coop' ? 'Co-op' : 'Deathmatch') + ' · P' + (NET.slot + 1) + ' E1M1');
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    NET.starting = false;
+  }
+}
+async function exitNet() {
+  if (!NET.active && !NET.pending && !NET.starting) { renderNetPill(); return false; }
+  NET.session++;
+  if (NET.waitTimer) { clearTimeout(NET.waitTimer); NET.waitTimer = 0; }
+  const wasActive = NET.active;
+  NET.active = false; NET.pending = null; NET.agreedMode = null;
+  NET.mode = 'solo'; NET.stallStart = 0; NET.pendingWeapon = -1;
+  NET.localCmds = new Map(); NET.remoteCmds = new Map();
+  NET.netTic = 1; NET.netSendTic = INPUT_DELAY + 1;
+  renderNetPill(); netView();
+  if (!wasActive || NET.restoring) return false;
+  if (!guestModule || !wadBytes) return false;
+  NET.restoring = true;
+  try {
+    const { ex } = await makeGuest();
+    guest = ex;
+    mapOn = false;
+    const mb = $('btnMap'); if (mb) mb.classList.remove('on');
+    for (const code of activeCodes) if (code !== 9 && guest.key_down) guest.key_down(code);
+    tic = 0; acc = 0;
+    netView();
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    NET.restoring = false;
+  }
+}
+function netOnMatched() {
+  const slot = (H.player === 0 || H.player === 1) ? H.player : 0;
+  NET.slot = slot;
+  // Fresh buffers per match; early peer packets refill remoteCmds.
+  if (!NET.active && !NET.pending) {
+    NET.localCmds = new Map(); NET.remoteCmds = new Map();
+    NET.netTic = 1; NET.netSendTic = INPUT_DELAY + 1;
+    NET.hp = [100, 100]; NET.frags = [0, 0];
+  }
+  if (slot === 0) {
+    NET.agreedMode = (H.netMode === 'coop' || H.netMode === 'deathmatch') ? H.netMode : 'deathmatch';
+    try { if (H.ws && H.ws.readyState === 1) H.ws.send(JSON.stringify({ type: 'match_ready', net_mode: NET.agreedMode, skill: 2, map: 1 })); } catch (_) { /* quiet */ }
+    startNet(netCfgFor(NET.agreedMode)).catch(() => { /* quiet */ });
+  } else if (NET.agreedMode) {
+    startNet(netCfgFor(NET.agreedMode)).catch(() => { /* quiet */ });
+  } else if (!NET.waitTimer && !NET.pending) {
+    // P1 waits for P0's match_ready (relay matched echoes own net_mode);
+    // fall back to own mode after 400 ms so a lost ready never stalls.
+    NET.waitTimer = setTimeout(() => {
+      NET.waitTimer = 0;
+      if (!NET.active && !H.solo && H.matched) {
+        startNet(netCfgFor(NET.agreedMode || H.netMode)).catch(() => { /* quiet */ });
+      }
+    }, 400);
+    renderNetPill();
+  }
+  netView();
+}
+function netStep() {
+  if (!NET.active || !guest) return;
+  // Capture ahead up to INPUT_DELAY+2 buffered local tics.
+  if (NET.netSendTic - NET.netTic <= INPUT_DELAY + 2) {
+    const cmd = captureLocalCmd();
+    NET.localCmds.set(NET.netSendTic, cmd);
+    sendNetPkt(NET.netSendTic, cmd);
+    NET.netSendTic++;
+  }
+  let steps = 0;
+  while (NET.localCmds.has(NET.netTic) && NET.remoteCmds.has(NET.netTic) && steps < 2) {
+    const local = NET.localCmds.get(NET.netTic);
+    const remote = NET.remoteCmds.get(NET.netTic);
+    const p0Cmd = NET.slot === 0 ? local : remote;
+    const p1Cmd = NET.slot === 0 ? remote : local;
+    const packed = guest.net_tick(NET.netTic, p0Cmd | 0, p1Cmd | 0) | 0;
+    const u = packed >>> 0;
+    NET.hp = [u & 0xFF, (u >>> 8) & 0xFF];
+    NET.frags = [(u >>> 16) & 0xFF, (u >>> 24) & 0xFF];
+    NET.localCmds.delete(NET.netTic);
+    NET.remoteCmds.delete(NET.netTic);
+    const done = NET.netTic;
+    NET.netTic++;
+    tic = done;
+    pumpAudio();
+    hydraSendTic(done, true);
+    steps++;
+  }
+  // Stall handling: resend buffered local cmds, show Syncing after 500 ms.
+  if (NET.localCmds.has(NET.netTic) && !NET.remoteCmds.has(NET.netTic)) {
+    const now = performance.now();
+    if (!NET.stallStart) NET.stallStart = now;
+    if (now - NET.stallStart > 180 && now - NET.lastResend >= 250) {
+      NET.lastResend = now;
+      for (const [seq, cmd] of NET.localCmds) sendNetPkt(seq, cmd);
+    }
+  } else {
+    NET.stallStart = 0;
+  }
+  renderNetPill();
 }
 
 const KEYMAP = {
@@ -1224,6 +1460,7 @@ function connectHydra(resetRetries, opts) {
   ws.onmessage = (ev) => onHydraMessage(ev.data);
   ws.onerror = () => { /* quiet: onclose drives reconnect */ };
   ws.onclose = () => {
+    exitNet().catch(() => { /* quiet */ });
     stopPing();
     if (H.ws === ws) H.ws = null;
     H.matched = false;
@@ -1241,6 +1478,7 @@ function connectHydra(resetRetries, opts) {
   };
 }
 async function leaveHydra() {
+  try { await exitNet(); } catch (_) { /* quiet: closing anyway */ }
   H.intent = false;
   H.retries = 0;
   if (H.reconnectTimer) { clearTimeout(H.reconnectTimer); H.reconnectTimer = 0; }
@@ -1295,13 +1533,40 @@ function onHydraMessage(data) {
       renderPeer();
       renderPill();
       if (H.headOpen === true) ensureSessionRegistered().catch(() => { /* fallback */ });
+      // True 2P lockstep only on a full non-solo match (relay matched with
+      // peer_connected:true). Solo matched stays in init()/tick() mode.
+      if (!H.solo && m.peer_connected === true) netOnMatched();
       break;
     case 'peer_connected':
-    case 'match_ready':
       H.peerConnected = true;
       if (!H.solo && H.matched) setHydraStatus('Matched P' + ((H.player ?? 0) + 1));
       renderPill();
       break;
+    case 'match_ready':
+      H.peerConnected = true;
+      if (!H.solo && H.matched) setHydraStatus('Matched P' + ((H.player ?? 0) + 1));
+      renderPill();
+      // P0 dictates the agreed (net_mode, skill, map): P1 starts only now
+      // (or after its 400 ms fallback) so both guests share one config.
+      if (!H.solo && m.from === 0 && H.player === 1) {
+        if (m.net_mode === 'coop' || m.net_mode === 'deathmatch') {
+          NET.agreedMode = m.net_mode;
+          applyNetMode(m.net_mode);
+        }
+        if (!NET.active) startNet(netCfgFor(NET.agreedMode || H.netMode)).catch(() => { /* quiet */ });
+      }
+      break;
+    case 'net_pkt': {
+      const seq = (typeof m.seq === 'number') ? m.seq : parseInt(String(m.seq), 10);
+      const cmd = parseInt(String(m.data), 10);
+      if (Number.isFinite(seq) && Number.isFinite(cmd) && seq >= 1 && seq >= NET.netTic) {
+        NET.remoteCmds.set(seq, cmd | 0);
+        NET.lastRemoteTs = performance.now();
+        NET.stallStart = 0;
+      }
+      netView();
+      break;
+    }
     case 'session_funded': {
       const uh = String(m.utxo_hash || '');
       if (/^[0-9a-f]{64}$/i.test(uh) && m.addr_hex && m.return_addr_hex && H.sessionKey) {
@@ -1347,6 +1612,7 @@ function onHydraMessage(data) {
     case 'peer_left':
       H.matched = false;
       H.peer = null;
+      exitNet().catch(() => { /* quiet */ });
       setHydraStatus('Peer left' + (m.reason ? ' (' + String(m.reason).slice(0, 24) + ')' : '') + ' — waiting…');
       renderPeer();
       break;
@@ -1386,7 +1652,7 @@ function currentCmd() {
   let btns = 0;
   if (has(157)) btns |= 1;
   if (has(32)) btns |= 2;
-  for (let w = 49; w <= 55; w++) if (has(w)) btns |= (1 << (w - 47));
+  for (let w = 49; w <= 55; w++) if (has(w)) btns |= 4 | ((w - 49) << 3); // BT_CHANGE | i<<BT_WEAPONSHIFT
   return {
     player_slot: H.player === null || H.player === undefined ? 0 : H.player,
     forwardmove: fwd, sidemove: side, angleturn: ang, buttons: btns,
@@ -1434,12 +1700,12 @@ function refreshHashReal() {
     H.hashPending = false;
   }
 }
-function hydraSendTic(gametic) {
+function hydraSendTic(gametic, force) {
   H.lastGametic = gametic;
   const ws = H.ws;
   if (!H.intent || !H.matched || !ws || ws.readyState !== 1 || !guest) return;
   const now = performance.now();
-  if (now - H.lastSendTs < 1000 / 35) return; // cap relay at 35 Hz even if uncapped
+  if (!force && now - H.lastSendTs < 1000 / 35) return; // cap relay at 35 Hz even if uncapped
   try {
     const cmd = currentCmd();
     const [fbPtr] = guest.fb_info();
@@ -1542,7 +1808,15 @@ function frame(ts) {
   lastTs = ts;
   if (dt > 0) fpsEma = fpsEma * 0.9 + (1000 / dt) * 0.1;
   acc += dt;
-  if (uncapped) {
+  if (NET.pending && !NET.active && !NET.starting && netGuestReady()) {
+    startNet(NET.pending).catch(() => { /* quiet */ });
+  }
+  if (NET.active) {
+    const step = 1000 / 35;
+    let n = 0;
+    while (acc >= step && n < 5) { netStep(); acc -= step; n++; }
+    if (n === 5) acc = 0;
+  } else if (uncapped) {
     // One tic per rendered frame (guest runs as fast as JS allows).
     doTick();
     acc = 0;
@@ -1563,12 +1837,12 @@ function frame(ts) {
       window.__doomCenterPixel = [...px];
     } catch (_) { /* probe optional */ }
   }
+  window.__doomFps = fpsEma;
+  window.__doomTics = tic;
   if (ts - hudTimer > 250 && hudEl.classList.contains('open')) {
     hudTimer = ts;
     $('hFps').textContent = fpsEma.toFixed(1);
     $('hTics').textContent = String(tic);
-    window.__doomFps = fpsEma;
-    window.__doomTics = tic;
   }
   if (frames % 90 === 0 && hudEl.classList.contains('open')) {
     const [fbPtr] = guest.fb_info();

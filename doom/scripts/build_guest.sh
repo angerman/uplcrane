@@ -34,7 +34,7 @@ echo "building doom/build/doom_guest.wasm (initial=max=${MEM_BYTES} bytes)"
     -Wl,--export=doom_guest_init -Wl,--export=doom_guest_tick \
     -Wl,--export=doom_guest_fb_ptr -Wl,--export=doom_guest_gametic \
     -Wl,--export=doom_guest_sound_ptr \
-    -Wl,--export=doom_guest_key_down -Wl,--export=doom_guest_key_up \
+    -Wl,--export=doom_guest_key_down -Wl,--export=doom_guest_key_up -Wl,--export=doom_guest_init_net -Wl,--export=doom_guest_net_tick \
     -Wl,--initial-memory="$MEM_BYTES" -Wl,--max-memory="$MEM_BYTES" \
     -Wl,-z,stack-size=65536 -Wl,--stack-first \
     c/doom_guest.c -o build/doom_guest.wasm

@@ -1,6 +1,6 @@
 //! `doom-host` — runs the `wasm2uplc`-lowered PureDOOM guest
 //! (`Constr 0 [init_fn, tick_fn, fb_info_fn, key_down?, key_up?,
-//! sound_ptr?]`) on uplcrane's
+//! sound_ptr?, init_net?, net_tick?]`) on uplcrane's
 //! `LazyCompiledProgram` with a 64 MiB linear memory.
 //!
 //! The WAD is copied into linear memory at [`WAD_PTR`] before
@@ -130,9 +130,10 @@ impl Host {
             (t, f.to_vec())
         };
         // Entry shape: [init, tick, fb_info] plus the optional
-        // [key_down, key_up, sound_ptr] slots (0 = absent). Accept
-        // every prefix length in 3..=6 so legacy flats keep loading.
-        if tag != 0 || !(3..=6).contains(&fields.len()) {
+        // [key_down, key_up, sound_ptr, init_net, net_tick] slots
+        // (0 = absent). Accept every prefix length in 3..=8 so
+        // legacy flats keep loading.
+        if tag != 0 || !(3..=8).contains(&fields.len()) {
             return Err(format!("root: expected Constr 0 [init,tick,fb_info,...], got tag {tag} / {} fields", fields.len()));
         }
         let (init_fn, tick_fn, fb_info_fn) = (fields[0], fields[1], fields[2]);

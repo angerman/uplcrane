@@ -285,3 +285,178 @@ void *doom_guest_sound_ptr(void) {
 
 void doom_guest_key_down(int key) { doom_key_down((doom_key_t)key); }
 void doom_guest_key_up(int key) { doom_key_up((doom_key_t)key); }
+
+/* ------------------------------------------------------------------ */
+/* Deterministic 2-player lockstep netplay (Co-op / Deathmatch).       */
+/*                                                                     */
+/* doom_guest_init_net(wad_ptr, wad_len, packed_cfg) is a standalone    */
+/* alternative to doom_guest_init (call exactly one of them; the      */
+/* engine is initialised once via doom_init). packed_cfg layout:       */
+/*   bits  0..1  player_slot (0 = P1, 1 = P2; >1 clamps to 1)          */
+/*   bit   2     is_deathmatch (0 = Co-op, 1 = Deathmatch)             */
+/*   bits  3..5  skill (0..4; out-of-range -> 2 = sk_medium/HMP)       */
+/*   bits  6..9  episode (1..3; out-of-range -> 1)                     */
+/*   bits 10..13 map (1..9; out-of-range -> 1)                         */
+/*                                                                     */
+/* doom_guest_net_tick(tic_num, p0_cmd, p1_cmd) -> i32 state           */
+/* Each command packs one ticcmd_t into 32 bits:                       */
+/*   bits  0..7  forwardmove (int8,  standard range -50..+50)          */
+/*   bits  8..15 sidemove    (int8,  standard range -50..+50)          */
+/*   bits 16..23 angleturn_hi (int8; angleturn = hi << 8, covering     */
+/*                DOOM's exact +-640 / +-1280 turn speeds)             */
+/*   bits 24..31 buttons (BT_ATTACK=1, BT_USE=2, BT_CHANGE=4,          */
+/*                weapon slot in bits 27..29 = wpn << 3)               */
+/* Return value packs live HUD state, byte per field (little-endian):  */
+/*   bits  0..7  p0_hp    bits  8..15 p1_hp                             */
+/*   bits 16..23 p0_frags bits 24..31 p1_frags                          */
+/* where hp = clamp(players[i].mo ? mo->health : players[i].health,   */
+/* 0, 255) and frags = clamp(sum_j players[i].frags[j], 0, 255).       */
+/*                                                                     */
+/* Both peers feed the identical (p0_cmd, p1_cmd) pair per tic, so     */
+/* both simulate the identical world; only displayplayer (the local    */
+/* slot) differs, giving each peer its own first-person view.          */
+/* ------------------------------------------------------------------ */
+static void g_unpack_netcmd(int packed, ticcmd_t *cmd, int slot) {
+    uint32_t p = (uint32_t)packed;
+    cmd->forwardmove = (char)(p & 0xFFu);
+    cmd->sidemove = (char)((p >> 8) & 0xFFu);
+    cmd->angleturn = (short)(((int)(signed char)((p >> 16) & 0xFFu)) << 8);
+    cmd->buttons = (unsigned char)((p >> 24) & 0xFFu);
+    cmd->chatchar = 0;
+    /* Mirror G_BuildTiccmd so G_Ticker's netgame consistency check
+     * compares against the value it stored 12 tics ago on this peer;
+     * identical lockstep worlds store identical values. */
+    cmd->consistancy = consistancy[slot][gametic % BACKUPTICS];
+}
+
+static int g_net_hp(int slot) {
+    int hp = players[slot].mo ? players[slot].mo->health : players[slot].health;
+    if (hp < 0) hp = 0;
+    if (hp > 255) hp = 255;
+    return hp;
+}
+static int g_net_frags(int slot) {
+    int f = 0;
+    for (int j = 0; j < MAXPLAYERS; j++) f += players[slot].frags[j];
+    if (f < 0) f = 0;
+    if (f > 255) f = 255;
+    return f;
+}
+
+/* Deferred level load for init_net (see doom_guest_net_tick). */
+static int g_net_pending;
+static int g_net_skill, g_net_episode, g_net_map;
+
+void doom_guest_init_net(const void *wad_ptr, int wad_len, int packed_cfg) {
+    int slot = (int)((uint32_t)packed_cfg & 3u);
+    int is_dm = (int)(((uint32_t)packed_cfg >> 2) & 1u);
+    int skill = (int)(((uint32_t)packed_cfg >> 3) & 7u);
+    int episode = (int)(((uint32_t)packed_cfg >> 6) & 0xFu);
+    int map = (int)(((uint32_t)packed_cfg >> 10) & 0xFu);
+    if (slot > 1) slot = 1;
+    if (skill > 4) skill = 2; /* default sk_medium (Hurt Me Plenty) */
+    if (episode < 1 || episode > 3) episode = 1;
+    if (map < 1 || map > 9) map = 1;
+
+    g_wad = (const unsigned char *)wad_ptr;
+    g_wad_len = wad_len;
+    g_tic = 0;
+    g_bump = 0; g_free_head = G_NIL;
+    for (int i = 0; i < 16; i++) g_files[i].used = 0;
+    mb_used = 6;
+    doom_set_print(g_print);
+    doom_set_malloc(g_malloc, g_free);
+    doom_set_file_io(g_open, g_close, g_read, g_write, g_seek, g_tell, g_eof);
+    doom_set_gettime(g_gettime);
+    doom_set_exit(g_exit);
+    doom_set_getenv(g_getenv);
+    doom_set_resolution(320, 200);
+    doom_init(1, g_argv, 0);
+
+    /* doom_init left the engine on the title/demo screen as a plain
+     * single-player game. Reconfigure it in place as a 2-player
+     * netgame; the level itself loads on the first net tick via
+     * G_InitNew (G_DoNewGame would reset
+     * netgame/playeringame/consoleplayer). G_InitNew calls
+     * M_ClearRandom and G_DoLoadLevel, which spawns Co-op players
+     * at playerstarts[0..1] (via P_SpawnMapThing) and defers
+     * Deathmatch spawns to the first G_Ticker reborn pass
+     * (G_DeathMatchSpawnPlayer picks a deathmatchstarts[] spot).
+     * No UDP handshake (D_ArbitrateNetStart/TryRunTics) is involved:
+     * singletics stays true and doom_guest_net_tick below drives
+     * exactly one G_Ticker per lockstep tic. */
+    netgame = true;
+    netdemo = false;
+    demoplayback = false;
+    demorecording = false;
+    deathmatch = is_dm ? 1 : 0;
+    consoleplayer = slot;
+    displayplayer = slot;
+    playeringame[0] = true;
+    playeringame[1] = true;
+    playeringame[2] = false;
+    playeringame[3] = false;
+    ticdup = 1;
+    singletics = true;
+    for (int i = 0; i < MAXPLAYERS; i++) {
+        for (int j = 0; j < BACKUPTICS; j++) {
+            g_memset(&netcmds[i][j], 0, sizeof(ticcmd_t));
+            consistancy[i][j] = 0;
+        }
+    }
+    for (int j = 0; j < BACKUPTICS; j++)
+        g_memset(&localcmds[j], 0, sizeof(ticcmd_t));
+    /* Defer the level load to the first doom_guest_net_tick: nesting
+     * doom_init + G_InitNew (full P_SetupLevel) inside one top-level
+     * host application exhausts the UPLC backend arena (E_OOB trap)
+     * on the wasm2uplc guest, while loading inside a tick matches
+     * the proven single-player demo flow (G_DoPlayDemo -> G_InitNew
+     * during a tick). D_StartTitle (run by doom_init) also leaves
+     * advancedemo set; doom_guest_net_tick clears it before the
+     * load so the first tic cannot hijack into the title sequence. */
+    g_net_skill = skill;
+    g_net_episode = episode;
+    g_net_map = map;
+    g_net_pending = 1;
+}
+
+int doom_guest_net_tick(int tic_num, int p0_cmd, int p1_cmd) {
+    g_tic = tic_num;
+    if (g_net_pending) {
+        g_net_pending = 0;
+        advancedemo = false;
+        gameaction = ga_nothing;
+        M_ClearRandom();
+        precache = false;
+        G_InitNew((skill_t)g_net_skill, g_net_episode, g_net_map);
+        precache = true;
+        advancedemo = false;
+        gameaction = ga_nothing;
+        maketic = gametic;
+    }
+    /* Invariant: ticdup == 1 and maketic == gametic at tic entry, so
+     * slot gametic % BACKUPTICS is the buffer G_Ticker reads. */
+    maketic = gametic;
+    g_unpack_netcmd(p0_cmd, &netcmds[0][gametic % BACKUPTICS], 0);
+    g_unpack_netcmd(p1_cmd, &netcmds[1][gametic % BACKUPTICS], 1);
+    /* One singletics D_DoomLoop body, minus G_BuildTiccmd: both
+     * players' commands come from the lockstep pair above, never
+     * from local keyboard state. */
+    I_StartTic();
+    D_ProcessEvents();
+    if (advancedemo)
+        D_DoAdvanceDemo();
+    M_Ticker();
+    G_Ticker();
+    gametic++;
+    maketic++;
+    S_UpdateSounds(players[consoleplayer].mo);
+    D_Display();
+    /* D_Display -> NetUpdate may build (and discard) localcmds and
+     * advance maketic when it sees new time-based tics; restore the
+     * invariant so the next injected pair lands in the slot G_Ticker
+     * will read. */
+    maketic = gametic;
+    return (g_net_hp(0) & 0xFF) | ((g_net_hp(1) & 0xFF) << 8)
+         | ((g_net_frags(0) & 0xFF) << 16) | ((g_net_frags(1) & 0xFF) << 24);
+}
