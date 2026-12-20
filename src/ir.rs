@@ -8,13 +8,13 @@ pub type FuncId = u32;
 pub type LocalId = u32;
 pub type ConstId = u32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VarRef {
     Local(LocalId),
     Env(u32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FuncKind {
     Entry,
     Closure,
@@ -49,27 +49,27 @@ pub struct IrModule {
     pub constants: Vec<Constant>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DirectCaseTarget {
     pub func_id: FuncId,
     pub arity: usize,
     pub captures: Vec<VarRef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IrCaseBranch {
     pub direct: Option<DirectCaseTarget>,
     pub fallback: IrExpr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineCaseBranch {
     pub field_locals: Vec<LocalId>,
     pub body: Box<IrExpr>,
     pub fallback: Option<Box<IrExpr>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IrExpr {
     Var(VarRef),
     Fixnum(i64),

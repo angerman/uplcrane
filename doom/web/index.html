@@ -3,8 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<link rel="icon" href="data:,">
-<title>DOOM — UPLC&rarr;WASM JIT (uplcrane)</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<title>PLAY UPLC DOOM — Live In-Browser UPLC&rarr;WASM JIT (uplcrane)</title>
+<meta name="description" content="Play real DOOM compiled from Untyped Plutus Core (.flat) live in your browser via uplcrane's WASM backend + WebGL. 83 FPS V8, bit-identical to clang -O2. Brought to you by @angerman.">
+<meta name="theme-color" content="#000000">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Unhinged PL Corp. // UPLC DOOM">
+<meta property="og:title" content="PLAY UPLC DOOM — Live In-Browser UPLC→WASM JIT">
+<meta property="og:description" content="Real PureDOOM compiled from Untyped Plutus Core (.flat) live in your browser via uplcrane's WASM backend + WebGL. Desktop &amp; mobile touch controls. Brought to you by @angerman.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@angerman">
+<meta name="twitter:creator" content="@angerman">
+<meta name="twitter:title" content="PLAY UPLC DOOM — Live In-Browser UPLC→WASM JIT">
+<meta name="twitter:description" content="Play real DOOM compiled from Untyped Plutus Core (.flat) live in your browser via uplcrane's WASM backend + WebGL. Brought to you by @angerman.">
 <style>
   html, body {
     margin: 0; padding: 0; height: 100%; overflow: hidden;
@@ -34,7 +45,35 @@
     position: absolute; top: calc(max(10px, env(safe-area-inset-top)) + 38px); right: 12px;
     z-index: 29; background: rgba(10,10,10,.82); border: 1px solid #333;
     border-radius: 8px; padding: 10px 12px; font-size: 11.5px; line-height: 1.65;
-    max-width: min(92vw, 340px); display: none;
+    max-width: min(92vw, 340px); max-height: calc(100dvh - 60px); overflow-y: auto; display: none;
+  }
+  #hydraPill {
+    position: absolute; top: max(10px, env(safe-area-inset-top)); left: 12px;
+    z-index: 30; display: inline-flex; align-items: center; gap: 6px;
+    background: rgba(12,12,12,.72); color: #d8d8d8;
+    border: 1px solid #3a3a3a; border-radius: 999px; padding: 5px 10px;
+    font: inherit; font-size: 11px; letter-spacing: .04em; cursor: pointer;
+    max-width: calc(100vw - 110px); white-space: nowrap; overflow: hidden;
+  }
+  #hydraPill:hover { border-color: #ffb000; }
+  #hydraPill .dot {
+    flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: #ffb000;
+  }
+  #hydraPill.live .dot { background: #3ee08f; }
+  #hydraPill .st { color: #ffb000; font-weight: 700; }
+  #hydraPill.live .st { color: #3ee08f; }
+  #hud .hydra-sec { border-top: 1px solid #333; margin-top: 10px; padding-top: 8px; }
+  #hud .hydra-sec h3 { font-size: 12px; margin: 0 0 6px; color: #eee; letter-spacing: .06em; }
+  #hud input[type="text"] {
+    background: #141414; color: #eee; border: 1px solid #444; border-radius: 5px;
+    font: inherit; font-size: 11.5px; padding: 4px 6px; width: 118px; max-width: 42vw;
+  }
+  #hud .txmode { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 2px; }
+  #hud .txmode label { margin-right: 0; cursor: pointer; }
+  #hud .roomlink { word-break: break-all; }
+  #hud .hidden { display: none; }
+  @media (max-width: 480px) {
+    #hydraPill { font-size: 10px; padding: 4px 8px; gap: 4px; }
   }
   #hud.open { display: block; }
   #hud .k { color: #8a8a8a; }
@@ -46,33 +85,162 @@
   }
   #hud button:hover { background: #2a2a2a; }
   #hud label { margin-right: 8px; }
+  /* ---- Handheld joypad touch deck ---- */
+  body { --deck-h: 252px; }
+  #padToggle {
+    position: absolute; top: max(10px, env(safe-area-inset-top)); right: 64px;
+    z-index: 30; display: none; background: rgba(12,12,12,.72); color: #d8d8d8;
+    border: 1px solid #3a3a3a; border-radius: 6px; padding: 6px 10px;
+    font: inherit; font-size: 12px; cursor: pointer;
+  }
+  @media (pointer: fine) { #padToggle { display: block; } }
+  #padToggle.on { border-color: #ffb000; color: #ffb000; }
   #touch {
+    --stick: 140px; --knob: 58px; --dbtn: 58px; --diamond: 176px;
     position: absolute; inset: auto 0 0 0; z-index: 20; display: none;
-    justify-content: space-between; align-items: flex-end;
-    padding: 0 14px calc(10px + env(safe-area-inset-bottom)) 14px;
+    box-sizing: border-box; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
     pointer-events: none;
   }
-  #touch.on { display: flex; }
-  .cluster { pointer-events: none; display: grid; gap: 8px; }
-  #dpad { grid-template-columns: 52px 52px 52px; grid-template-rows: 52px 52px 52px; }
-  #actions { grid-template-columns: 62px 62px; }
-  .tbtn {
-    pointer-events: auto; touch-action: none;
-    background: rgba(20,20,20,.55); color: #eee; border: 1.5px solid rgba(255,255,255,.45);
-    border-radius: 50%; font: inherit; font-size: 12px; font-weight: 700;
-    display: flex; align-items: center; justify-content: center; text-align: center;
+  #touch.on { display: block; }
+  #touch button, #stickBase, #stickKnob, #diamond { box-sizing: border-box; }
+  #touch button {
+    pointer-events: auto; touch-action: none; font: inherit; font-weight: 700;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent; cursor: pointer;
   }
-  .tbtn.active { background: rgba(255,176,0,.55); border-color: #ffb000; color: #000; }
-  .tbtn.wide { border-radius: 14px; height: 44px; }
-  #dpad .tbtn { width: 52px; height: 52px; }
-  #actions .tbtn { width: 62px; height: 62px; }
-  #actions .tbtn.small { width: 52px; height: 52px; font-size: 11px; }
-  #wpnRow { display: flex; gap: 6px; pointer-events: none; }
-  #wpnRow .tbtn { width: 36px; height: 36px; border-radius: 10px; font-size: 12px; }
-  .spacer { visibility: hidden; }
-  @media (orientation: portrait) {
-    #dpad { grid-template-columns: 56px 56px 56px; grid-template-rows: 56px 56px; }
-    #dpad .tbtn { width: 56px; height: 56px; }
+  /* Portrait deck mode: solid gamepad deck below a shrink-wrapped canvas. */
+  @media (orientation: portrait) and (pointer: coarse) {
+    body.pad-on #gl { height: calc(100dvh - var(--deck-h)); }
+    #touch {
+      height: var(--deck-h); display: none; flex-direction: column;
+      padding: 10px 14px calc(12px + env(safe-area-inset-bottom)) 14px;
+      background: linear-gradient(#17191d, #0b0c0e);
+      border-top: 1px solid #2c2f33; box-shadow: 0 -6px 24px rgba(0,0,0,.55);
+    }
+    #touch.on { display: flex; }
+    #padTop {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      pointer-events: none;
+    }
+    #padMain {
+      flex: 1; display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; pointer-events: none;
+    }
+    #touch .shoulder { padding: 7px 9px; font-size: 10.5px; min-width: 78px; }
+    #centerPills button { padding: 7px 9px; font-size: 10.5px; }
+  }
+  /* Landscape / desktop overlay mode: translucent controls over fullscreen canvas. */
+  @media (orientation: landscape), (pointer: fine) {
+    #touch { inset: 0; }
+    #padMain {
+      position: absolute; left: 0; right: 0; bottom: 0;
+      display: flex; align-items: flex-end; justify-content: space-between;
+      padding: 0 calc(14px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+      pointer-events: none; background: transparent; border: 0; box-shadow: none;
+    }
+    #btnStrafeL {
+      position: absolute; pointer-events: auto;
+      left: calc(18px + env(safe-area-inset-left));
+      bottom: calc(var(--diamond) + 26px);
+    }
+    #btnStrafeR {
+      position: absolute; pointer-events: auto;
+      right: calc(18px + env(safe-area-inset-right));
+      bottom: calc(var(--diamond) + 26px);
+    }
+    #centerPills {
+      position: absolute; pointer-events: auto; left: 50%; transform: translateX(-50%);
+      top: calc(8px + env(safe-area-inset-top));
+    }
+  }
+  @media (orientation: landscape) {
+    #touch { --stick: 124px; --knob: 54px; --dbtn: 52px; --diamond: 156px; }
+  }
+  #centerPills { display: flex; gap: 6px; pointer-events: none; }
+  #centerPills button, .shoulder {
+    background: rgba(22,24,28,.88); color: #cfd3d8; border: 1.5px solid #454a51;
+    border-radius: 999px; padding: 7px 12px; font-size: 11px; letter-spacing: .06em;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.10), 0 2px 6px rgba(0,0,0,.5);
+  }
+  #centerPills button.active, .shoulder.active {
+    background: #ffb000; border-color: #ffb000; color: #111;
+  }
+  #btnMap.on { border-color: #3ee08f; color: #3ee08f; }
+  #btnMap.on.active { color: #111; }
+  .shoulder { min-width: 96px; white-space: nowrap; }
+  #centerPills button { white-space: nowrap; }
+  /* Left analog stick */
+  #stickZone {
+    pointer-events: auto; touch-action: none; flex: 0 0 auto;
+    width: calc(var(--stick) + 28px); height: calc(var(--stick) + 28px);
+    display: flex; align-items: center; justify-content: center;
+  }
+  #stickBase {
+    position: relative; width: var(--stick); height: var(--stick); border-radius: 50%;
+    background: radial-gradient(circle at 50% 38%, #26292f, #121316 72%);
+    border: 2px solid #3a3f46;
+    box-shadow: inset 0 3px 10px rgba(0,0,0,.75), inset 0 -1px 0 rgba(255,255,255,.08), 0 3px 10px rgba(0,0,0,.5);
+  }
+  #stickBase.rim { border-color: #ffb000; }
+  #stickBase .tick {
+    position: absolute; color: #8a9099; font-size: 11px; line-height: 1; pointer-events: none;
+  }
+  #stickBase .tick.n { top: 5px; left: 50%; transform: translateX(-50%); }
+  #stickBase .tick.s { bottom: 5px; left: 50%; transform: translateX(-50%); }
+  #stickBase .tick.w { left: 7px; top: 50%; transform: translateY(-50%); }
+  #stickBase .tick.e { right: 7px; top: 50%; transform: translateY(-50%); }
+  #stickKnob {
+    position: absolute; left: 50%; top: 50%; width: var(--knob); height: var(--knob);
+    border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle at 38% 32%, #565d66, #2b2f35 68%, #1d2024);
+    border: 1.5px solid #6b727c;
+    box-shadow: 0 4px 10px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.22);
+    transform: translate(-50%, -50%);
+    will-change: transform;
+  }
+  #stickKnob::after {
+    content: ""; position: absolute; inset: 30%; border-radius: 50%;
+    background: rgba(0,0,0,.35); box-shadow: inset 0 1px 3px rgba(0,0,0,.8);
+  }
+  /* Right 4-button diamond */
+  #diamond {
+    position: relative; flex: 0 0 auto; pointer-events: auto; touch-action: none;
+    width: var(--diamond); height: var(--diamond);
+  }
+  #diamond::before {
+    content: ""; position: absolute; inset: 14%; border-radius: 50%;
+    background: radial-gradient(circle, rgba(30,33,38,.85), rgba(16,17,20,.55));
+    border: 1px solid rgba(255,255,255,.09);
+  }
+  .dbtn {
+    position: absolute; width: var(--dbtn); height: var(--dbtn); border-radius: 50%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 0; font-size: 11px; letter-spacing: .04em; line-height: 1.25;
+    background: radial-gradient(circle at 38% 30%, #33373e, #17181b 72%);
+    border: 2px solid #565d66; color: #e8eaed;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.14), inset 0 -3px 6px rgba(0,0,0,.55), 0 3px 8px rgba(0,0,0,.55);
+  }
+  .dbtn small { font-size: 9px; font-weight: 400; color: #9aa1a9; letter-spacing: .08em; }
+  .dbtn.north { top: 0; left: 50%; transform: translateX(-50%); border-color: #7a6a3a; }
+  .dbtn.south { bottom: 0; left: 50%; transform: translateX(-50%); border-color: #a13a40; }
+  .dbtn.west { left: 0; top: 50%; transform: translateY(-50%); border-color: #35708c; }
+  .dbtn.east { right: 0; top: 50%; transform: translateY(-50%); border-color: #3f7d5c; }
+  .dbtn.active { transform: translateX(-50%) scale(.94); color: #101114; }
+  .dbtn.west.active, .dbtn.east.active { transform: translateY(-50%) scale(.94); }
+  .dbtn.north.active, .dbtn.south.active { transform: translateX(-50%) scale(.94); }
+  #btnFire { color: #ffb3b5; }
+  #btnFire.active { background: radial-gradient(circle at 40% 32%, #ff7a7e, #c22a30); border-color: #ff8a8e; color: #fff; box-shadow: 0 0 18px rgba(229,72,77,.55), inset 0 1px 0 rgba(255,255,255,.35); }
+  #btnUse { color: #a9e8c6; }
+  #btnUse.active { background: radial-gradient(circle at 40% 32%, #7be0ab, #1f7a4d); border-color: #7be0ab; color: #fff; box-shadow: 0 0 18px rgba(62,224,143,.45), inset 0 1px 0 rgba(255,255,255,.35); }
+  #btnRun { color: #a5dcf5; }
+  #btnRun.active { background: radial-gradient(circle at 40% 32%, #6ecdf2, #166b8f); border-color: #6ecdf2; color: #fff; box-shadow: 0 0 18px rgba(56,189,248,.45), inset 0 1px 0 rgba(255,255,255,.35); }
+  #btnWpn { color: #ffe1a1; }
+  #btnWpn.active { background: radial-gradient(circle at 40% 32%, #ffd27a, #b57d10); border-color: #ffd27a; color: #111; box-shadow: 0 0 18px rgba(255,176,0,.5), inset 0 1px 0 rgba(255,255,255,.4); }
+  #diamondCenter {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    color: #62686f; font-size: 9px; letter-spacing: .22em; pointer-events: none;
   }
 </style>
 </head>
@@ -81,10 +249,15 @@
   <canvas id="gl"></canvas>
   <div id="status">loading&hellip;</div>
 
+  <button id="hydraPill" type="button" title="Cardano Preview Hydra L2 — open Hydra panel">
+    <span class="dot"></span><span>HYDRA L2 ·</span><span class="st" id="hydraPillState">STANDBY</span><span id="hydraPillTps">· — TPS · — ms</span>
+  </button>
   <button id="hudToggle" type="button" title="Show/hide info">HUD</button>
+  <button id="padToggle" type="button" title="Show/hide touch joypad">PAD</button>
   <div id="hud">
     <div><span class="k">.flat SHA-256</span><br><span class="v" id="hFlatSha">—</span></div>
     <div><span class="k">UPLC&rarr;WASM compile</span> <span class="v" id="hCompileMs">—</span></div>
+    <div><span class="k">Boot</span> <span class="v" id="hBootMode">UPLC&rarr;WASM (live JIT)</span></div>
     <div><span class="k">Browser JIT (WebAssembly.compile)</span> <span class="v" id="hJitMs">—</span></div>
     <div><span class="k">FPS</span> <span class="v" id="hFps">—</span> &nbsp;<span class="k">tics</span> <span class="v" id="hTics">0</span></div>
     <div><span class="k">framebuffer SHA-256</span><br><span class="v" id="hFbSha">—</span></div>
@@ -105,34 +278,57 @@
       WASD/arrows move · Ctrl/F/click fire · E/Space use · Shift run ·
       1–7 weapons · Esc menu · Enter select · Tab/M automap · drop a .wad to swap
     </div>
+    <div class="hydra-sec" id="hydraSection">
+      <h3>Hydra L2 Multiplayer &amp; TPS</h3>
+      <div>
+        <button type="button" id="btnHydraJoin">Join 2P Hydra Match</button>
+        <button type="button" id="btnHydraLeave" class="hidden">Leave</button>
+        <input type="text" id="hydraRoom" placeholder="Room code (optional)" autocomplete="off" spellcheck="false" aria-label="Room code (optional)">
+      </div>
+      <div id="hydraRoomRow" class="hidden" style="margin-top:4px">
+        <span class="k">room link</span>
+        <span class="v roomlink" id="hHydraRoomLink"></span>
+        <button type="button" id="btnHydraCopy">Copy</button>
+      </div>
+      <div class="txmode" role="radiogroup" aria-label="Transaction mode">
+        <label><input type="radio" name="txMode" value="per_frame" checked> 35 Hz Per-Frame (1 tx/tic)</label>
+        <label><input type="radio" name="txMode" value="checkpoint"> 1 Hz Checkpoint</label>
+      </div>
+      <div><span class="k">Status</span> <span class="v" id="hHydraStatus">Standby</span></div>
+      <div><span class="k">Session Tx</span> <span class="v" id="hHydraSession">—</span></div>
+      <div><span class="k">Head</span> <span class="v" id="hHydraHead">—</span></div>
+      <div><span class="k">Live TPS (1s / 10s)</span> <span class="v" id="hHydraTps">—</span></div>
+      <div><span class="k">Peak TPS</span> <span class="v" id="hHydraPeak">—</span></div>
+      <div><span class="k">Confirmed L2 Txs</span> <span class="v" id="hHydraConfirmed">—</span></div>
+      <div><span class="k">Snapshot # / Latency</span> <span class="v" id="hHydraSnap">—</span></div>
+      <div><span class="k">Peer Sync / Hash</span> <span class="v" id="hHydraPeer">—</span></div>
+    </div>
   </div>
 
-  <div id="touch">
-    <div class="cluster" id="dpad">
-      <span class="spacer"></span>
-      <button type="button" class="tbtn" data-codes="173,105" aria-label="Forward">▲</button>
-      <span class="spacer"></span>
-      <button type="button" class="tbtn" data-codes="172" aria-label="Left">◀</button>
-      <button type="button" class="tbtn" data-codes="175,116" aria-label="Back">▼</button>
-      <button type="button" class="tbtn" data-codes="174" aria-label="Right">▶</button>
-    </div>
-    <div>
-      <div id="wpnRow">
-        <button type="button" class="tbtn" data-codes="49">1</button>
-        <button type="button" class="tbtn" data-codes="50">2</button>
-        <button type="button" class="tbtn" data-codes="51">3</button>
-        <button type="button" class="tbtn" data-codes="52">4</button>
-        <button type="button" class="tbtn" data-codes="53">5</button>
-        <button type="button" class="tbtn" data-codes="54">6</button>
-        <button type="button" class="tbtn" data-codes="55">7</button>
+  <div id="touch" aria-label="Touch joypad">
+    <div id="padTop">
+      <button type="button" class="shoulder" id="btnStrafeL" data-code="44" aria-label="Strafe left">L ◀ STRF</button>
+      <div id="centerPills">
+        <button type="button" id="btnEsc" data-code="27" aria-label="Menu">ESC</button>
+        <button type="button" id="btnMap" data-code="9" aria-label="Automap">MAP</button>
+        <button type="button" id="btnEnt" data-code="13" aria-label="Confirm">ENT</button>
       </div>
-      <div class="cluster" id="actions" style="margin-top:8px">
-        <button type="button" class="tbtn small" data-codes="182">RUN</button>
-        <button type="button" class="tbtn" data-codes="157">FIRE</button>
-        <button type="button" class="tbtn small" data-codes="27">ESC</button>
-        <button type="button" class="tbtn" data-codes="32">USE</button>
-        <button type="button" class="tbtn small" data-codes="9">MAP</button>
-        <button type="button" class="tbtn small" data-codes="13">ENT</button>
+      <button type="button" class="shoulder" id="btnStrafeR" data-code="46" aria-label="Strafe right">STRF ▶ R</button>
+    </div>
+    <div id="padMain">
+      <div id="stickZone" aria-label="Move stick">
+        <div id="stickBase">
+          <span class="tick n">↑</span><span class="tick s">↓</span>
+          <span class="tick w">←</span><span class="tick e">→</span>
+          <div id="stickKnob"></div>
+        </div>
+      </div>
+      <div id="diamond" aria-label="Action diamond">
+        <button type="button" class="dbtn north" id="btnWpn" aria-label="Cycle weapon"><span>WPN</span><small id="wpnNum">1</small></button>
+        <button type="button" class="dbtn west" id="btnRun" data-code="182" aria-label="Run">RUN</button>
+        <button type="button" class="dbtn east" id="btnUse" data-code="32" aria-label="Use">USE</button>
+        <button type="button" class="dbtn south" id="btnFire" data-code="157" aria-label="Fire">FIRE</button>
+        <div id="diamondCenter">◆</div>
       </div>
     </div>
   </div>

@@ -13,11 +13,11 @@
 //!   `runtime.rs`, except variable-size payloads are stored inline).
 //! * **Memory layout** (one `WebAssembly.Memory`):
 //!   `[0, 64 MiB)` guest linear memory (the DOOM guest's WAD slot is at
-//!   16 MiB; JS writes the WAD there before `init`), then a read-only
-//!   constant region built from `IrModule::constants`, then a bump arena.
-//!   `arena_reset` rewinds the bump pointer to the watermark saved at the
-//!   end of `init`, exactly like `ArenaWatermark` on the native host.
-//! * **Functions**: every non-inlined `IrFunc` becomes one WASM function
+//!   16 MiB; JS writes the WAD there before `init`), then bigint scratch space, a
+//!   read-only constant region built from `IrModule::constants`, then a bump arena.
+//!   `arena_reset` keeps the exported roots and releases temporary objects
+//!   allocated during initialization or subsequent ticks.
+//! * **Functions**: each reachable canonical body becomes a WASM function
 //!   `(env: i64, arg: i64) -> i64` (loops: `(env, args...) -> i64`).
 //!   Closures/delays are objects `{table_idx, env_len, captures...}` in the
 //!   arena and dispatch through a `funcref` table with `call_indirect`;
@@ -26,18 +26,12 @@
 //!   `loop`/`br` whose header locals are the loop-carried variables, so
 //!   `LoopContinue` never grows the call stack; tail-position applies use
 //!   `return_call`/`return_call_indirect`.
-//! * **Case targets** that are only reached from a `Case` branch with a
-//!   direct target may be inlined at the branch under a strict size
-//!   budget. The per-branch currying shim closures synthesized by
-//!   the lowerer (`lower_case_branch` step 2) are never emitted:
-//!   materializing one instead builds a closure for the shared
-//!   `case_curry` helper, and field-count mismatches call the target
-//!   directly (excess) or materialize that curry closure (partial).
-//!   `Case` dispatch resolves the scrutinee object pointer once and
-//!   dispatches a single time.
-//! * **Builtins**: integer/i32/float/memory ops get inline fixnum fast
-//!   paths identical to the Cranelift JIT's (same overflow/div rules),
-//!   falling back to generated WASM helpers (`builtin_slow`, limb-based
+//! * **Case targets** remain callable for partial applications. Identical
+//!   paths through nested two-field projections share their suffixes.
+//!   Per-branch currying shims use a shared `case_curry` closure.
+//! * **Builtins**: loops keep native i32 and memory fast paths inline.
+//!   Shared helpers handle repeated checks, allocation, and slow paths
+//!   (`builtin_slow`, limb-based
 //!   bigint incl. `expModInteger`, bytestring/string/list/pair/data ops,
 //!   `memCmp`, case coercion, partial-builtin application). Linear-memory
 //!   builtins lower to native `i32.load`/`store`/`memory.copy`/`fill`
@@ -53,8 +47,8 @@
 //! `arena_reset()`, `arena_watermark() -> i32`, `key_down(code)`,
 //! `key_up(code)`, `key_mask() -> i32`, `last_error() -> i32`.
 //! `init` evaluates the entry, expects `Constr 0 [init, tick, fb_info,
-//! key_down?, key_up?]` (extra fields optional), calls
-//! `init(Constr 0 [wad_ptr, wad_len])`, then saves the arena watermark.
+//! key_down?, key_up?]` (extra fields optional), saves the arena watermark,
+//! then calls `init(Constr 0 [wad_ptr, wad_len])`.
 
 use std::collections::HashMap;
 
@@ -86,8 +80,24 @@ fn err<T>(m: impl Into<String>) -> Result<T, WasmBackendError> {
 /// Guest linear-memory size (bytes): the wasm2uplc guest was lowered with
 /// `--mem-size 67108864`, WAD at 16 MiB.
 pub const GUEST_MEM_SIZE: u64 = 64 * 1024 * 1024;
-/// Bump-arena size after the constant region.
-pub const ARENA_SIZE: u64 = 64 * 1024 * 1024;
+/// Bump-arena size after the constant region. Initial only: the
+/// arena grows on demand (16 MiB chunks) up to MAX_MEMORY_PAGES, so a
+/// small initial arena keeps mobile-Safari instantiation cheap while
+/// the DOOM guest still gets its full growable headroom.
+pub const ARENA_SIZE: u64 = 16 * 1024 * 1024;
+// The arithmetic helpers call only leaf limb operations and the allocator.
+// They cannot reenter each other, invoke guest code or expose scratch
+// pointers. Each instance can therefore reuse a single workspace outside
+// guest memory. The largest operation is division, with two operands,
+// a quotient, remainder, adjusted result and a one-limb increment.
+const MAG_BYTES: u64 = MAX_MAG_LIMBS as u64 * 4;
+const MAG_A: u64 = GUEST_MEM_SIZE;
+const MAG_B: u64 = MAG_A + MAG_BYTES;
+const MAG_OUT: u64 = MAG_B + MAG_BYTES;
+const MAG_Q: u64 = MAG_OUT + 2 * MAG_BYTES;
+const MAG_R: u64 = MAG_Q + 2 * MAG_BYTES;
+const MAG_ONE: u64 = MAG_R + 2 * MAG_BYTES;
+const CONST_BASE: u64 = MAG_ONE + 8;
 const PAGE: u64 = 65536;
 /// Maximum linear-memory size (pages): 2 GiB growable headroom.
 pub const MAX_MEMORY_PAGES: u64 = 32768;
@@ -413,29 +423,18 @@ impl ConstBuilder {
 }
 
 // ---------------------------------------------------------------------
-// Planning: structural dedup, function/table indices, case inlining.
+// Planning: structural dedup, function/table indices, shared case dispatch.
 // ---------------------------------------------------------------------
 
-fn hash_func(f: &IrFunc) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}", f.kind).hash(&mut h);
-    f.param.hash(&mut h);
-    f.env_len.hash(&mut h);
-    // Debug of the body is deterministic for a given IR tree.
-    format!("{:?}", f.body).hash(&mut h);
-    h.finish()
-}
-
-/// A function that will be emitted as a real WASM function.
+/// Mapping from IR functions to emitted functions and shared runtime helpers.
 struct Plan {
     /// canonical (deduped) source func id -> wasm func index.
     wasm_of: HashMap<u32, u32>,
     /// wasm func index -> canonical source func id.
     func_of_wasm: Vec<u32>,
-    /// CaseTarget funcs inlined at their `Case` branch (not emitted
-    /// unless also called via `CallCaseTarget`).
-    inline_case: std::collections::HashSet<u32>,
+    /// Immutable results for closed constructor trees applied to themselves.
+    static_trees: HashMap<u32, (i64, i64)>,
+    pow64: Vec<bool>,
     /// loop arity -> wasm type index for `(env, args...) -> i64`.
     loop_ty: HashMap<usize, u32>,
     /// source func id -> canonical func id.
@@ -452,257 +451,137 @@ struct Plan {
 const TY_CLOSURE: u32 = 0; // (i64, i64) -> i64
 const TY_DELAY: u32 = 1; // (i64) -> i64
 
-fn collect_refs(e: &IrExpr, case_direct: &mut Vec<u32>, callcase: &mut Vec<u32>) {
+/// Collect all references, including targets that escape via partial application.
+fn collect_all_refs(e: &IrExpr, all: &mut Vec<u32>) {
     match e {
-        IrExpr::Let { rhs, body, .. } => {
-            collect_refs(rhs, case_direct, callcase);
-            collect_refs(body, case_direct, callcase)
-        }
-        IrExpr::AddSteps { inner, .. } => collect_refs(inner, case_direct, callcase),
-        IrExpr::Apply { func, arg } => {
-            collect_refs(func, case_direct, callcase);
-            collect_refs(arg, case_direct, callcase)
-        }
-        IrExpr::Force { expr } => collect_refs(expr, case_direct, callcase),
-        IrExpr::SaturatedBuiltin { args, .. } => {
-            for a in args {
-                collect_refs(a, case_direct, callcase);
-            }
-        }
-        IrExpr::IfThenElse {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_refs(cond, case_direct, callcase);
-            collect_refs(then_branch, case_direct, callcase);
-            collect_refs(else_branch, case_direct, callcase)
-        }
-        IrExpr::ChooseList {
-            list,
-            nil_branch,
-            cons_branch,
-            ..
-        } => {
-            collect_refs(list, case_direct, callcase);
-            collect_refs(nil_branch, case_direct, callcase);
-            collect_refs(cons_branch, case_direct, callcase)
-        }
-        IrExpr::Constr { fields, .. } => {
-            for f in fields {
-                collect_refs(f, case_direct, callcase);
-            }
-        }
-        IrExpr::Case { scrutinee, branches } => {
-            collect_refs(scrutinee, case_direct, callcase);
-            for b in branches {
-                if let Some(d) = &b.direct {
-                    case_direct.push(d.func_id);
-                }
-                collect_refs(&b.fallback, case_direct, callcase);
-            }
-        }
-        IrExpr::InlineCase {
-            scrutinee, branches,
-        } => {
-            collect_refs(scrutinee, case_direct, callcase);
-            for b in branches {
-                collect_refs(&b.body, case_direct, callcase);
-                if let Some(f) = &b.fallback {
-                    collect_refs(f, case_direct, callcase);
-                }
-            }
-        }
-        IrExpr::CallCaseTarget { func_id, .. } => callcase.push(*func_id),
-        IrExpr::LoopContinue { args, .. } | IrExpr::CallLoop { args, .. } => {
-            for a in args {
-                collect_refs(a, case_direct, callcase);
-            }
-        }
-        _ => {}
-    }
-}
-
-
-/// Collect every func_id referenced by `e` (Make/CallLoop/direct/
-/// CallCaseTarget), tagged by whether it is a Make* site.
-fn collect_all_refs(e: &IrExpr, all: &mut Vec<u32>, makes: &mut Vec<u32>) {
-    match e {
-        IrExpr::MakeClosure { func_id, captures } | IrExpr::MakeDelay { func_id, captures } => {
-            all.push(*func_id);
-            makes.push(*func_id);
-            for c in captures {
-                let _ = c;
-            }
-        }
+        IrExpr::MakeClosure { func_id, .. }
+        | IrExpr::MakeDelay { func_id, .. }
+        | IrExpr::CallCaseTarget { func_id, .. } => all.push(*func_id),
         IrExpr::CallLoop { func_id, args, .. } => {
             all.push(*func_id);
             for a in args {
-                collect_all_refs(a, all, makes);
+                collect_all_refs(a, all);
             }
         }
-        IrExpr::CallCaseTarget { func_id, env_captures, arg_vars, .. } => {
-            all.push(*func_id);
-            for v in env_captures.iter().chain(arg_vars.iter()) {
-                let _ = v;
-            }
-        }
-        _ => collect_refs_sube(e, all, makes),
-    }
-}
-
-fn collect_refs_sube(e: &IrExpr, all: &mut Vec<u32>, makes: &mut Vec<u32>) {
-    match e {
         IrExpr::Let { rhs, body, .. } => {
-            collect_all_refs(rhs, all, makes);
-            collect_all_refs(body, all, makes);
+            collect_all_refs(rhs, all);
+            collect_all_refs(body, all);
         }
-        IrExpr::AddSteps { inner, .. } => collect_all_refs(inner, all, makes),
+        IrExpr::AddSteps { inner, .. } => collect_all_refs(inner, all),
         IrExpr::Apply { func, arg } => {
-            collect_all_refs(func, all, makes);
-            collect_all_refs(arg, all, makes);
+            collect_all_refs(func, all);
+            collect_all_refs(arg, all);
         }
-        IrExpr::Force { expr } => collect_all_refs(expr, all, makes),
+        IrExpr::Force { expr } => collect_all_refs(expr, all),
         IrExpr::SaturatedBuiltin { args, .. } => {
             for a in args {
-                collect_all_refs(a, all, makes);
+                collect_all_refs(a, all);
             }
         }
         IrExpr::IfThenElse { cond, then_branch, else_branch, .. } => {
-            collect_all_refs(cond, all, makes);
-            collect_all_refs(then_branch, all, makes);
-            collect_all_refs(else_branch, all, makes);
+            collect_all_refs(cond, all);
+            collect_all_refs(then_branch, all);
+            collect_all_refs(else_branch, all);
         }
         IrExpr::ChooseList { list, nil_branch, cons_branch, .. } => {
-            collect_all_refs(list, all, makes);
-            collect_all_refs(nil_branch, all, makes);
-            collect_all_refs(cons_branch, all, makes);
+            collect_all_refs(list, all);
+            collect_all_refs(nil_branch, all);
+            collect_all_refs(cons_branch, all);
         }
         IrExpr::Constr { fields, .. } => {
             for f in fields {
-                collect_all_refs(f, all, makes);
+                collect_all_refs(f, all);
             }
         }
         IrExpr::Case { scrutinee, branches } => {
-            collect_all_refs(scrutinee, all, makes);
+            collect_all_refs(scrutinee, all);
             for b in branches {
                 if let Some(d) = &b.direct {
                     all.push(d.func_id);
                 }
-                collect_all_refs(&b.fallback, all, makes);
+                collect_all_refs(&b.fallback, all);
             }
         }
         IrExpr::InlineCase { scrutinee, branches } => {
-            collect_all_refs(scrutinee, all, makes);
+            collect_all_refs(scrutinee, all);
             for b in branches {
-                collect_all_refs(&b.body, all, makes);
+                collect_all_refs(&b.body, all);
                 if let Some(f) = &b.fallback {
-                    collect_all_refs(f, all, makes);
+                    collect_all_refs(f, all);
                 }
             }
         }
         IrExpr::LoopContinue { args, .. } => {
             for a in args {
-                collect_all_refs(a, all, makes);
+                collect_all_refs(a, all);
             }
-        }
-        IrExpr::MakeClosure { captures, .. } | IrExpr::MakeDelay { captures, .. } => {
-            for _c in captures {}
         }
         _ => {}
     }
 }
 
 
-/// Iterative Tarjan SCC over `nodes` following `edges` (restricted to
-/// nodes satisfying `keep`). Returns components (each a Vec of nodes).
-fn tarjan_scc(
-    nodes: &[u32],
-    edges: &HashMap<u32, Vec<u32>>,
-    keep: &dyn Fn(u32) -> bool,
-) -> Vec<Vec<u32>> {
-    let mut index: HashMap<u32, u32> = HashMap::new();
-    let mut low: HashMap<u32, u32> = HashMap::new();
-    let mut on_stack: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut st: Vec<u32> = Vec::new();
-    let mut counter: u32 = 0;
-    let mut out: Vec<Vec<u32>> = Vec::new();
-    for &start in nodes {
-        if !keep(start) || index.contains_key(&start) {
-            continue;
+/// A projection has no captured state. Its behavior is determined by
+/// the selected formal and the remaining path. The lowerer creates
+/// parents before children. Visiting them in reverse canonicalizes suffixes first.
+/// Direct branches implement currying from the target itself, independent
+/// of the synthesized fallback shim.
+fn projection(f: &IrFunc, alias: &[u32]) -> Option<(u32, Option<u32>)> {
+    if f.kind != FuncKind::CaseTarget(2) || f.env_len != 0 { return None; }
+    match &f.body {
+        IrExpr::Var(VarRef::Local(i @ 0..=1)) => Some((*i, None)),
+        IrExpr::Case { scrutinee, branches } if branches.len() == 1 => {
+            let IrExpr::Var(VarRef::Local(i @ 0..=1)) = **scrutinee else { return None };
+            let d = branches[0].direct.as_ref()?;
+            if d.arity != 2 || !d.captures.is_empty() || d.func_id <= f.id { return None; }
+            Some((i, Some(alias[d.func_id as usize])))
         }
-        // explicit DFS stack: (node, child_pos)
-        let mut call: Vec<(u32, usize)> = vec![(start, 0)];
-        index.insert(start, counter);
-        low.insert(start, counter);
-        counter += 1;
-        st.push(start);
-        on_stack.insert(start);
-        while let Some(&(v, pos)) = call.last() {
-            let succ: &[u32] = edges.get(&v).map(|e| e.as_slice()).unwrap_or(&[]);
-            if pos < succ.len() {
-                call.last_mut().unwrap().1 += 1;
-                let w = succ[pos];
-                if !keep(w) {
-                    continue;
-                }
-                if !index.contains_key(&w) {
-                    index.insert(w, counter);
-                    low.insert(w, counter);
-                    counter += 1;
-                    st.push(w);
-                    on_stack.insert(w);
-                    call.push((w, 0));
-                } else if on_stack.contains(&w) {
-                    let li = index[&w];
-                    let lv = low.get_mut(&v).unwrap();
-                    if li < *lv {
-                        *lv = li;
-                    }
-                }
-            } else {
-                call.pop();
-                if let Some(&(parent, _)) = call.last() {
-                    let lv = low[&v];
-                    let lp = low.get_mut(&parent).unwrap();
-                    if lv < *lp {
-                        *lp = lv;
-                    }
-                }
-                if low[&v] == index[&v] {
-                    let mut comp = Vec::new();
-                    loop {
-                        let w = st.pop().unwrap();
-                        on_stack.remove(&w);
-                        comp.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    out.push(comp);
-                }
-            }
-        }
+        _ => None,
     }
-    out
+}
+
+/// Fold a pure constructor tree of closures into the constant image for
+/// the self-application of a closed builder. The ordinary body still runs
+/// for any other argument. No field evaluation may have side effects.
+fn static_tree(cb: &mut ConstBuilder, plan: &Plan, expr: &IrExpr, param: Option<u32>, closure: i64) -> Option<i64> {
+    match expr {
+        IrExpr::Constr { tag, fields } => {
+            let mut words = vec![HEAP_CONSTR as i64, *tag as i64, fields.len() as i64];
+            for field in fields { words.push(static_tree(cb, plan, field, param, closure)?); }
+            Some(cb.words(&words) as i64 | TAG_HEAP as i64)
+        }
+        IrExpr::MakeClosure { func_id, captures } => {
+            let idx = *plan.wasm_of.get(&plan.alias[*func_id as usize])?;
+            let mut words = vec![idx as i64, captures.len() as i64];
+            for &v in captures {
+                if !matches!(v, VarRef::Local(i) if Some(i) == param) { return None; }
+                words.push(closure);
+            }
+            Some(cb.words(&words) as i64 | TAG_CLOSURE as i64)
+        }
+        _ => None,
+    }
 }
 
 fn plan(ir: &IrModule) -> Plan {
     // Dedup identical functions (exact body+kind+param+env match).
-    let mut by_hash: HashMap<u64, u32> = HashMap::new();
+    let mut projections = HashMap::new();
+    let mut identical = HashMap::new();
     let mut alias: Vec<u32> = vec![0; ir.functions.len()];
     let mut canonical: Vec<u32> = Vec::new();
-    for f in &ir.functions {
-        let h = hash_func(f);
-        if let Some(&c) = by_hash.get(&h) {
-            alias[f.id as usize] = c;
-        } else {
-            by_hash.insert(h, f.id);
-            alias[f.id as usize] = f.id;
-            canonical.push(f.id);
+    for f in ir.functions.iter().rev() {
+        if let Some(path) = projection(f, &alias) {
+            let id = *projections.entry(path).or_insert(f.id);
+            alias[f.id as usize] = id;
+            if id == f.id { canonical.push(id); }
+            continue;
         }
+        let key = (f.kind, f.param, f.env_len, f.num_locals, &f.body);
+        let id = *identical.entry(key).or_insert(f.id);
+        alias[f.id as usize] = id;
+        if id == f.id { canonical.push(id); }
     }
+    canonical.reverse();
     let alias_of = |id: u32| alias[id as usize];
 
     // ---- Curry-stage recognition (lower_case_branch step 2) ----
@@ -762,145 +641,28 @@ fn plan(ir: &IrModule) -> Plan {
             break;
         }
     }
-    let curry_targets: std::collections::HashSet<u32> =
-        curry_stage.values().map(|v| v.0).collect();
-
-    // ---- CaseTarget inlining + dead-function pruning ----
-    // Per-canonical-func reference lists (alias bodies are identical
-    // by dedup hashing, so scanning canonical bodies suffices).
-    let mut all_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut make_refs: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut target_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    for &cid in &canonical {
-        let f = &ir.functions[cid as usize];
-        let mut all: Vec<u32> = Vec::new();
-        let mut makes: Vec<u32> = Vec::new();
-        collect_all_refs(&f.body, &mut all, &mut makes);
-        for &m in &makes {
-            make_refs.insert(alias_of(m));
-        }
-        all_refs.insert(cid, all.iter().map(|&i| alias_of(i)).collect());
-        let mut direct: Vec<u32> = Vec::new();
-        let mut callcase: Vec<u32> = Vec::new();
-        collect_refs(&f.body, &mut direct, &mut callcase);
-        let mut edges: Vec<u32> = direct
-            .iter()
-            .chain(callcase.iter())
-            .map(|&i| alias_of(i))
-            .collect();
-        edges.sort_unstable();
-        edges.dedup();
-        target_refs.insert(cid, edges);
-    }
-    // CaseTargets in trivial SCCs (no cycles, no self-edge) and never
-    // materialized via Make* can be inlined at every use site.
-    let is_target = |cid: u32| matches!(ir.functions[cid as usize].kind, FuncKind::CaseTarget(_));
-    let sccs = tarjan_scc(&canonical, &target_refs, &is_target);
-    let mut inline_case = std::collections::HashSet::new();
-    for comp in &sccs {
-        if comp.len() == 1 {
-            let c = comp[0];
-            if is_target(c) && !make_refs.contains(&c) && !curry_targets.contains(&c) {
-                let self_edge = target_refs
-                    .get(&c)
-                    .map(|es| es.contains(&c))
-                    .unwrap_or(false);
-                if !self_edge {
-                    inline_case.insert(c);
-                }
-            }
-        }
-    }
-    // Site counts per canonical target over non-stage bodies:
-    // inlining a target referenced from many sites (possible after
-    // dedup merging) multiplies its body by the site count.
-    let mut target_sites: HashMap<u32, usize> = HashMap::new();
-    for &cid in &canonical {
-        if curry_stage.contains_key(&cid) {
-            continue;
-        }
-        let f = &ir.functions[cid as usize];
-        let mut direct: Vec<u32> = Vec::new();
-        let mut callcase: Vec<u32> = Vec::new();
-        collect_refs(&f.body, &mut direct, &mut callcase);
-        for r in direct.iter().chain(callcase.iter()) {
-            *target_sites.entry(alias_of(*r)).or_default() += 1;
-        }
-    }
-    // Expansion budget: a target is inlinable only if its fully
-    // expanded inline size/depth stay bounded (emission duplicates
-    // bodies per site; unbounded chains blow up code size).
-    {
-        fn measure(
-            c: u32,
-            ir: &IrModule,
-            alias_of: &dyn Fn(u32) -> u32,
-            inline_case: &std::collections::HashSet<u32>,
-            memo: &mut HashMap<u32, (usize, usize)>,
-            depth: usize,
-        ) -> (usize, usize) {
-            if depth > 32 {
-                return (usize::MAX, usize::MAX);
-            }
-            if let Some(&v) = memo.get(&c) {
-                return v;
-            }
-            let f = &ir.functions[c as usize];
-            let mut cost = format!("{:?}", f.body).len();
-            let mut maxd = 0usize;
-            let mut direct: Vec<u32> = Vec::new();
-            let mut callcase: Vec<u32> = Vec::new();
-            collect_refs(&f.body, &mut direct, &mut callcase);
-            for &r in direct.iter().chain(callcase.iter()) {
-                let rc = alias_of(r);
-                if inline_case.contains(&rc) {
-                    let (cc, dd) = measure(rc, ir, alias_of, inline_case, memo, depth + 1);
-                    cost = cost.saturating_add(cc);
-                    maxd = maxd.max(dd);
-                    if cost > 1200 {
-                        break;
-                    }
-                }
-            }
-            let v = (cost, maxd + 1);
-            memo.insert(c, v);
-            v
-        }
-        let mut memo: HashMap<u32, (usize, usize)> = HashMap::new();
-        let keep: Vec<u32> = inline_case
-            .iter()
-            .copied()
-            .filter(|&c| {
-                let (cost, depth) = measure(c, ir, &alias_of, &inline_case, &mut memo, 0);
-                cost <= 1200 && depth <= 3 && target_sites.get(&c).copied().unwrap_or(0) <= 2
-            })
-            .collect();
-        inline_case = keep.into_iter().collect();
-    }
+    // All direct targets remain addressable, including under-applied
+    // branches. Sharing projection suffixes avoids duplicating their bodies.
     // Reachability from the entry over every reference kind.
     let entry_c = alias_of(ir.entry);
     let mut reachable: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack: Vec<u32> = vec![entry_c];
     reachable.insert(entry_c);
     while let Some(c) = stack.pop() {
-        if let Some(refs) = all_refs.get(&c) {
-            for &r in refs {
-                if reachable.insert(r) {
-                    stack.push(r);
-                }
-            }
+        let mut refs = Vec::new();
+        collect_all_refs(&ir.functions[c as usize].body, &mut refs);
+        for r in refs {
+            let r = alias_of(r);
+            if reachable.insert(r) { stack.push(r); }
         }
     }
 
-    // Emit canonical funcs that are reachable and not inlined.
+    // Emit reachable canonical functions, except shared curry shims.
     // Entry is always emitted; helpers are appended after user funcs.
     let mut wasm_of: HashMap<u32, u32> = HashMap::new();
     let mut func_of_wasm: Vec<u32> = Vec::new();
     for &cid in &canonical {
         if curry_stage.contains_key(&cid) {
-            continue;
-        }
-        if cid != entry_c && inline_case.contains(&cid) {
             continue;
         }
         if cid != entry_c && !reachable.contains(&cid) {
@@ -910,7 +672,6 @@ fn plan(ir: &IrModule) -> Plan {
         wasm_of.insert(cid, idx);
         func_of_wasm.push(cid);
     }
-    let n_user = func_of_wasm.len() as u32;
 
     // Loop type indices: 2,3,... in order of first arity seen.
     let mut loop_ty: HashMap<usize, u32> = HashMap::new();
@@ -923,11 +684,11 @@ fn plan(ir: &IrModule) -> Plan {
             }
         }
     }
-    let _ = n_user;
     Plan {
         wasm_of,
         func_of_wasm,
-        inline_case,
+        static_trees: HashMap::new(),
+        pow64: ir.constants.iter().map(|c| matches!(c, Constant::Integer(n) if *n == num_bigint::BigInt::from(1u128 << 64))).collect(),
         loop_ty,
         alias,
         curry_stage,
@@ -972,6 +733,20 @@ struct Helpers {
     le_int: u32,
     case_fallback: u32,
     case_curry: u32,
+    case_excess: u32,
+    add_fast: u32,
+    sub_fast: u32,
+    mul_fast: u32,
+    div_fast: u32,
+    mod_fast: u32,
+    quot_fast: u32,
+    rem_fast: u32,
+    saturated_base: u32,
+    apply: u32,
+    reclaim: u32,
+    pair_case: u32,
+    boolean: u32,
+    unsigned: u32,
 }
 
 /// Type indices beyond the per-arity loop types.
@@ -1005,19 +780,17 @@ struct FC<'a> {
     const_vals: &'a [i64],
     /// current frame: IR LocalId -> wasm local
     locals: Vec<u32>,
-    /// current frame: Env index -> wasm local
-    env_locals: Vec<u32>,
     /// wasm local holding current frame env ptr (param 0 normally)
     env_ptr_local: u32,
-    next_local: u32,
     temps: Vec<u32>,
     temp_sp: usize,
-    alloc_t0: u32,
+    temp_max: usize,
     open: u32,
     loop_open: Option<u32>,
     loop_params: Vec<u32>,
     cur_func: u32,
     guest_mem: u64,
+    outline_builtins: bool,
 }
 
 type EResult<T> = Result<T, WasmBackendError>;
@@ -1026,10 +799,6 @@ impl<'a> FC<'a> {
     fn wasm_of(&self, func_id: u32) -> u32 {
         let canon = self.alias[func_id as usize];
         self.plan.wasm_of[&canon]
-    }
-    fn is_inlined(&self, func_id: u32) -> bool {
-        let canon = self.alias[func_id as usize];
-        self.plan.inline_case.contains(&canon)
     }
     fn is_curry_stage(&self, func_id: u32) -> bool {
         let canon = self.alias[func_id as usize];
@@ -1076,15 +845,11 @@ impl<'a> FC<'a> {
         }
         let t = self.temps[self.temp_sp];
         self.temp_sp += 1;
+        self.temp_max = self.temp_max.max(self.temp_sp);
         Ok(t)
     }
     fn temp_release(&mut self, n: usize) {
         self.temp_sp -= n;
-    }
-    fn fresh_local(&mut self) -> u32 {
-        let l = self.next_local;
-        self.next_local += 1;
-        l
     }
     fn enter(&mut self) {
         self.open += 1;
@@ -1105,41 +870,17 @@ impl<'a> FC<'a> {
             self.f.drop();
         }
     }
-    /// Emit inline bump alloc of `bytes` (const), storing ptr into `dest`.
-    /// Falls back to the `alloc` helper on overflow (which traps).
+    /// Reserve an aligned block through the shared allocator.
     fn emit_alloc_const(&mut self, bytes: u64, dest: u32, _bump_g: u32, _bump_end_g: u32) {
-        // Inline bump fast path; shared `alloc` helper on overflow
-        // (it recomputes from BUMP_G, which we leave unchanged then).
-        let n = align8(bytes as usize) as i64;
-        let scratch = self.alloc_t0;
-        self.f.global_get(BUMP_G);
-        self.f.i64_const(n);
-        self.f.i64_add();
-        self.f.local_set(scratch);
-        self.f.local_get(scratch);
-        self.f.global_get(BUMP_END_G);
-        self.f.i64_le_u();
-        self.f.if_(BlockType::Empty);
-        self.enter();
-        self.f.global_get(BUMP_G);
+        self.f.i64_const(align8(bytes as usize) as i64);
+        self.f.call(self.helpers.alloc);
         self.f.local_set(dest);
-        self.f.local_get(scratch);
-        self.f.global_set(BUMP_G);
-        self.f.else_();
-        self.f.i64_const(n);
-        let a = self.helpers.alloc;
-        self.f.call(a);
-        self.f.local_set(dest);
-        self.f.end();
-        self.leave();
     }
     fn load64_at(&mut self, base_local: u32, off: i64) {
         self.f.local_get(base_local);
-        self.f.i64_const(off);
-        self.f.i64_add();
         self.f.i32_wrap_i64();
         self.f.i64_load(wasm_encoder::MemArg {
-            offset: 0,
+            offset: off as u64,
             align: 3,
             memory_index: 0,
         });
@@ -1147,24 +888,20 @@ impl<'a> FC<'a> {
     /// store `val_local` at `[base_local + off]`
     fn store64(&mut self, base_local: u32, off: i64, val_local: u32) {
         self.f.local_get(base_local);
-        self.f.i64_const(off);
-        self.f.i64_add();
         self.f.i32_wrap_i64();
         self.f.local_get(val_local);
         self.f.i64_store(wasm_encoder::MemArg {
-            offset: 0,
+            offset: off as u64,
             align: 3,
             memory_index: 0,
         });
     }
     fn store64_const(&mut self, base_local: u32, off: i64, v: i64) {
         self.f.local_get(base_local);
-        self.f.i64_const(off);
-        self.f.i64_add();
         self.f.i32_wrap_i64();
         self.f.i64_const(v);
         self.f.i64_store(wasm_encoder::MemArg {
-            offset: 0,
+            offset: off as u64,
             align: 3,
             memory_index: 0,
         });
@@ -1188,42 +925,9 @@ impl<'a> FC<'a> {
     }
     /// Generic apply of values in locals `fl`,`al`; leaves result.
     fn emit_apply_vals(&mut self, fl: u32, al: u32) {
-        self.f.block(BlockType::Result(ValType::I64));
-        self.enter();
-        // if (f & 7) == 3
-        self.f.local_get(fl);
-        self.f.i64_const(7);
-        self.f.i64_and();
-        self.f.i64_const(3);
-        self.f.i64_eq();
-        self.f.if_(BlockType::Result(ValType::I64));
-        self.enter();
-        // env = f - 3 + 16 ; idx = load64(f-3)
-        self.f.local_get(fl);
-        self.f.i64_const(13);
-        self.f.i64_add();
-        // arg
-        self.f.local_get(al);
-        // idx: load64 at f-3
-        self.f.local_get(fl);
-        self.f.i64_const(-3);
-        self.f.i64_add();
-        self.f.i32_wrap_i64();
-        self.f.i64_load(wasm_encoder::MemArg {
-            offset: 0,
-            align: 3,
-            memory_index: 0,
-        });
-        self.f.i32_wrap_i64();
-        self.f.call_indirect(TY_CLOSURE, 0);
-        self.f.else_();
         self.f.local_get(fl);
         self.f.local_get(al);
-        self.f.call(self.helpers.apply_slow);
-        self.f.end();
-        self.leave();
-        self.f.end();
-        self.leave();
+        self.f.call(self.helpers.apply);
     }
     /// Generic force of value in local `dl`; leaves result.
     fn emit_force_val(&mut self, dl: u32) {
@@ -1339,6 +1043,11 @@ impl<'a> FC<'a> {
         if let Some(&(target, arity, c)) = self.plan.curry_stage.get(&canon) {
             return self.emit_make_curry_obj(target, arity, c, captures, dest, bump_g, bump_end_g);
         }
+        if let Some(&(closure, _)) = self.plan.static_trees.get(&canon) {
+            self.f.i64_const(closure - TAG_CLOSURE as i64);
+            self.f.local_set(dest);
+            return Ok(());
+        }
         let widx = self
             .plan
             .wasm_of
@@ -1409,6 +1118,13 @@ impl<'a> FC<'a> {
         self.f.i64_shr_s();
     }
     fn emit_slow_call(&mut self, id: i64, args: &[u32]) {
+        if self.outline_builtins {
+            if let Some(index) = SHARED_BUILTINS.iter().position(|b| b.builtin_id() as i64 == id) {
+                for &arg in args { self.f.local_get(arg); }
+                self.f.call(self.helpers.saturated_base + index as u32);
+                return;
+            }
+        }
         self.f.i64_const(id);
         for i in 0..6 {
             if i < args.len() {
@@ -1451,6 +1167,96 @@ impl<'a> FC<'a> {
         bump_g: u32,
         bump_end_g: u32,
     ) -> EResult<()> {
+        // wasm2uplc wraps signed words with ((x + 2^63) mod 2^64) - 2^63.
+        // Every fixnum is already in range. Evaluate x once, and preserve
+        // the ordinary arithmetic (including type errors) for other values.
+        if let (Builtin::SubtractInteger, [modulo, IrExpr::Const(bias)]) = (builtin, arg_exprs)
+            && let IrExpr::SaturatedBuiltin { builtin: Builtin::ModInteger, args, .. } = modulo
+            && let [sum, IrExpr::Const(modulus)] = args.as_slice()
+            && self.plan.pow64[*modulus as usize]
+            && let IrExpr::SaturatedBuiltin { builtin: Builtin::AddInteger, args, .. } = sum
+            && let [value, IrExpr::Const(offset)] = args.as_slice()
+            && [*bias, *offset].iter().all(|&i| matches!(&self.ir.constants[i as usize],
+                Constant::Integer(n) if *n == num_bigint::BigInt::from(1u64 << 63)))
+        {
+            self.emit_expr(value, false)?;
+            let t = self.temp()?;
+            self.f.local_set(t);
+            self.f.local_get(t);
+            self.f.i64_const(1);
+            self.f.i64_and();
+            self.f.i64_const(0);
+            self.f.i64_eq();
+            self.f.if_(BlockType::Result(ValType::I64));
+            self.f.local_get(t);
+            self.f.else_();
+            self.f.local_get(t);
+            self.f.i64_const(self.const_vals[*offset as usize]);
+            self.f.call(self.helpers.add_fast);
+            self.f.i64_const(self.const_vals[*modulus as usize]);
+            self.f.call(self.helpers.mod_fast);
+            self.f.i64_const(self.const_vals[*bias as usize]);
+            self.f.call(self.helpers.sub_fast);
+            self.f.end();
+            self.temp_release(1);
+            return Ok(());
+        }
+        // Simple binary helpers accept the operand stack directly.
+        let op = match builtin {
+            Builtin::AddInteger => Some(self.helpers.add_fast),
+            Builtin::SubtractInteger => Some(self.helpers.sub_fast),
+            Builtin::MultiplyInteger => Some(self.helpers.mul_fast),
+            Builtin::EqualsInteger => Some(self.helpers.eq_int),
+            Builtin::LessThanInteger => Some(self.helpers.lt_int),
+            Builtin::LessThanEqualsInteger => Some(self.helpers.le_int),
+            Builtin::DivideInteger => Some(self.helpers.div_fast),
+            Builtin::ModInteger => Some(self.helpers.mod_fast),
+            Builtin::QuotientInteger => Some(self.helpers.quot_fast),
+            Builtin::RemainderInteger => Some(self.helpers.rem_fast),
+            _ => None,
+        };
+        if let (Some(op), [lhs, rhs]) = (op, arg_exprs) {
+            self.emit_expr(lhs, false)?;
+            self.emit_expr(rhs, false)?;
+            self.f.call(op);
+            return Ok(());
+        }
+        // wasm2uplc lowers the scale factor for shifts as 2^k mod 2^64.
+        // For representable powers a shift is exact. Keep all other cases
+        // (including invalid exponents) on the existing builtin path.
+        if let (Builtin::ExpModInteger, [IrExpr::Fixnum(2), k, IrExpr::Const(m)]) = (builtin, arg_exprs) {
+            if self.plan.pow64[*m as usize] {
+                self.emit_expr(k, false)?;
+                let t = self.temp()?;
+                self.f.local_set(t);
+                self.f.local_get(t);
+                self.f.i64_const(1);
+                self.f.sink().i64_rotr();
+                self.f.i64_const(61);
+                self.f.i64_le_u();
+                self.f.if_(BlockType::Result(ValType::I64));
+                self.f.i64_const(2);
+                self.raw(t);
+                self.f.i64_shl();
+                self.f.else_();
+                self.f.i64_const(builtin.builtin_id() as i64);
+                self.f.i64_const(4);
+                self.f.local_get(t);
+                self.f.i64_const(self.const_vals[*m as usize]);
+                for _ in 0..3 { self.f.i64_const(0); }
+                self.f.call(self.helpers.builtin_slow);
+                self.f.end();
+                self.temp_release(1);
+                return Ok(());
+            }
+        }
+        if self.outline_builtins && !matches!(self.ir.functions[self.cur_func as usize].kind, FuncKind::Loop(_)) {
+            if let Some(slot) = SHARED_BUILTINS.iter().position(|b| *b == builtin) {
+                for arg in arg_exprs { self.emit_expr(arg, false)?; }
+                self.f.call(self.helpers.saturated_base + slot as u32);
+                return Ok(());
+            }
+        }
         let _ = (bump_g, bump_end_g);
         let id = builtin.builtin_id() as i64;
         let n = arg_exprs.len();
@@ -1469,249 +1275,6 @@ impl<'a> FC<'a> {
         let a2 = t.get(2).copied().unwrap_or(0);
         let guest = self.guest_mem as i64;
         match builtin {
-            Builtin::AddInteger | Builtin::SubtractInteger => {
-                let h = if builtin == Builtin::AddInteger {
-                    self.helpers.add_int
-                } else {
-                    self.helpers.sub_int
-                };
-                let is_add = builtin == Builtin::AddInteger;
-                let r = self.temp()?;
-                self.f.block(BlockType::Result(ValType::I64));
-                self.enter();
-                self.cond_both_fix(a0, a1);
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                // encoded-space add/sub: (a<<1)±(b<<1) == (a±b)<<1
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                if is_add {
-                    self.f.i64_add();
-                } else {
-                    self.f.i64_sub();
-                }
-                self.f.local_set(r);
-                // overflow? add: ((a^r)&(b^r))<0 ; sub: ((a^b)&(a^r))<0 (encoded space)
-                if is_add {
-                    self.f.local_get(a0);
-                    self.f.local_get(r);
-                    self.f.i64_xor();
-                    self.f.local_get(a1);
-                    self.f.local_get(r);
-                    self.f.i64_xor();
-                } else {
-                    self.f.local_get(a0);
-                    self.f.local_get(a1);
-                    self.f.i64_xor();
-                    self.f.local_get(a0);
-                    self.f.local_get(r);
-                    self.f.i64_xor();
-                }
-                self.f.i64_and();
-                self.f.i64_const(0);
-                self.f.i64_lt_s();
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                self.f.call(h);
-                self.f.else_();
-                self.f.local_get(r);
-                self.f.end();
-                self.leave();
-                self.f.else_();
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                self.f.call(h);
-                self.f.end();
-                self.leave();
-                self.f.end();
-                self.leave();
-                self.temp_release(1);
-            }
-            Builtin::MultiplyInteger => {
-                let h = self.helpers.mul_int;
-                let p = self.temp()?;
-                self.f.block(BlockType::Result(ValType::I64));
-                self.enter();
-                self.cond_both_fix(a0, a1);
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                // araw == 0 ?
-                self.raw(a0);
-                self.f.i64_const(0);
-                self.f.i64_eq();
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                self.f.i64_const(0);
-                self.f.else_();
-                // araw == -1 && b_enc != i64::MIN ?
-                self.raw(a0);
-                self.f.i64_const(-1);
-                self.f.i64_eq();
-                self.f.local_get(a1);
-                self.f.i64_const(i64::MIN);
-                self.f.i64_ne();
-                self.f.i32_and();
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                self.f.i64_const(0);
-                self.f.local_get(a1);
-                self.f.i64_sub();
-                self.f.else_();
-                // p = araw * b_enc ; fits iff p / araw == b_enc
-                self.raw(a0);
-                self.f.local_get(a1);
-                self.f.i64_mul();
-                self.f.local_set(p);
-                self.f.local_get(p);
-                self.raw(a0);
-                self.f.i64_div_s();
-                self.f.local_get(a1);
-                self.f.i64_eq();
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                self.f.local_get(p);
-                self.f.else_();
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                self.f.call(h);
-                self.f.end();
-                self.leave();
-                self.f.end();
-                self.leave();
-                self.f.end();
-                self.leave();
-                self.f.else_();
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                self.f.call(h);
-                self.f.end();
-                self.leave();
-                self.f.end();
-                self.leave();
-                self.temp_release(1);
-            }
-            Builtin::EqualsInteger | Builtin::LessThanInteger | Builtin::LessThanEqualsInteger => {
-                let h = match builtin {
-                    Builtin::EqualsInteger => self.helpers.eq_int,
-                    Builtin::LessThanInteger => self.helpers.lt_int,
-                    _ => self.helpers.le_int,
-                };
-                self.f.block(BlockType::Result(ValType::I64));
-                self.enter();
-                self.cond_both_fix(a0, a1);
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                self.f.i64_const(VAL_TRUE as i64);
-                self.f.i64_const(VAL_FALSE as i64);
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                match builtin {
-                    Builtin::EqualsInteger => self.f.i64_eq(),
-                    Builtin::LessThanInteger => self.f.i64_lt_s(),
-                    _ => self.f.i64_le_s(),
-                };
-                self.f.select();
-                self.f.else_();
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                self.f.call(h);
-                self.f.end();
-                self.leave();
-                self.f.end();
-                self.leave();
-            }
-            Builtin::QuotientInteger
-            | Builtin::RemainderInteger
-            | Builtin::DivideInteger
-            | Builtin::ModInteger => {
-                let h = match builtin {
-                    Builtin::DivideInteger => self.helpers.div_int,
-                    Builtin::ModInteger => self.helpers.mod_int,
-                    Builtin::QuotientInteger => self.helpers.quot_int,
-                    _ => self.helpers.rem_int,
-                };
-                let tq = self.temp()?;
-                let tr = self.temp()?;
-                self.f.block(BlockType::Result(ValType::I64));
-                self.enter();
-                self.cond_both_fix(a0, a1);
-                // braw != 0
-                self.raw(a1);
-                self.f.i64_const(0);
-                self.f.i64_ne();
-                self.f.i32_and();
-                if matches!(builtin, Builtin::DivideInteger | Builtin::QuotientInteger) {
-                    // !(araw==MIN_FIXNUM && braw==-1)
-                    self.raw(a0);
-                    self.f.i64_const(MIN_FIXNUM);
-                    self.f.i64_eq();
-                    self.raw(a1);
-                    self.f.i64_const(-1);
-                    self.f.i64_eq();
-                    self.f.i32_and();
-                    self.f.i32_eqz();
-                    self.f.i32_and();
-                }
-                self.f.if_(BlockType::Result(ValType::I64));
-                self.enter();
-                // tr = araw rem_s braw ; tq = araw div_s braw
-                self.raw(a0);
-                self.raw(a1);
-                self.f.i64_rem_s();
-                self.f.local_set(tr);
-                self.raw(a0);
-                self.raw(a1);
-                self.f.i64_div_s();
-                self.f.local_set(tq);
-                match builtin {
-                    Builtin::QuotientInteger => {
-                        self.f.local_get(tq);
-                    }
-                    Builtin::RemainderInteger => {
-                        self.f.local_get(tr);
-                    }
-                    Builtin::DivideInteger | Builtin::ModInteger => {
-                        // adjust when r!=0 && signs differ (cond last for select)
-                        if builtin == Builtin::DivideInteger {
-                            self.f.local_get(tq);
-                            self.f.i64_const(1);
-                            self.f.i64_sub();
-                            self.f.local_get(tq);
-                        } else {
-                            self.f.local_get(tr);
-                            self.raw(a1);
-                            self.f.i64_add();
-                            self.f.local_get(tr);
-                        }
-                        self.f.local_get(tr);
-                        self.f.i64_const(0);
-                        self.f.i64_ne();
-                        self.raw(a0);
-                        self.f.i64_const(0);
-                        self.f.i64_lt_s();
-                        self.raw(a1);
-                        self.f.i64_const(0);
-                        self.f.i64_lt_s();
-                        self.f.i32_xor();
-                        self.f.i32_and();
-                        self.f.select();
-                    }
-                    _ => unreachable!(),
-                }
-                self.f.i64_const(1);
-                self.f.i64_shl();
-                self.f.else_();
-                self.f.local_get(a0);
-                self.f.local_get(a1);
-                self.f.call(h);
-                self.f.end();
-                self.leave();
-                self.f.end();
-                self.leave();
-                self.temp_release(2);
-            }
             Builtin::I32Add
             | Builtin::I32Sub
             | Builtin::I32Mul
@@ -1922,15 +1485,11 @@ impl<'a> FC<'a> {
                     memory_index: 0,
                 };
                 self.emit_fast_slow(id, &args, |s| {
-                    s.cond_fix(a0);
-                    s.raw(a0);
-                    s.f.i64_const(0);
-                    s.f.i64_ge_s();
-                    s.raw(a0);
+                    s.f.local_get(a0);
+                    s.f.i64_const(1);
+                    s.f.sink().i64_rotr();
                     s.f.i64_const(guest - width);
-                    s.f.i64_le_s();
-                    s.f.i32_and();
-                    s.f.i32_and();
+                    s.f.i64_le_u();
                 }, |s| {
                     s.raw(a0);
                     s.f.i32_wrap_i64();
@@ -2031,14 +1590,12 @@ impl<'a> FC<'a> {
                     memory_index: 0,
                 };
                 self.emit_fast_slow(id, &args, |s| {
-                    s.cond_both_fix(a0, a1);
-                    s.raw(a0);
-                    s.f.i64_const(0);
-                    s.f.i64_ge_s();
-                    s.raw(a0);
+                    s.f.local_get(a0);
+                    s.f.i64_const(1);
+                    s.f.sink().i64_rotr();
                     s.f.i64_const(guest - width);
-                    s.f.i64_le_s();
-                    s.f.i32_and();
+                    s.f.i64_le_u();
+                    s.cond_fix(a1);
                     s.f.i32_and();
                 }, |s| {
                     s.raw(a0);
@@ -2261,6 +1818,22 @@ impl<'a> FC<'a> {
     /// Emit expr. tail=false: leaves one i64. tail=true: emits
     /// return/diverge only (leaves nothing).
     fn emit_expr(&mut self, e: &IrExpr, tail: bool) -> EResult<()> {
+        if !tail && matches!(e, IrExpr::Apply { .. } | IrExpr::Force { .. }
+            | IrExpr::CallLoop { .. } | IrExpr::CallCaseTarget { .. }) {
+            let mark = self.temp()?;
+            self.f.global_get(BUMP_G);
+            self.f.local_set(mark);
+            self.emit_expr_inner(e, false)?;
+            self.f.local_get(mark);
+            self.f.call(self.helpers.reclaim);
+            self.temp_release(1);
+            Ok(())
+        } else {
+            self.emit_expr_inner(e, tail)
+        }
+    }
+
+    fn emit_expr_inner(&mut self, e: &IrExpr, tail: bool) -> EResult<()> {
         let bump_g = BUMP_G;
         let bump_end_g = BUMP_END_G;
         match e {
@@ -2388,35 +1961,23 @@ impl<'a> FC<'a> {
                 else_branch,
                 ..
             } => {
+                if let Some(x) = unsigned_source(cond, then_branch, else_branch) {
+                    self.emit_expr(x, false)?;
+                    self.f.call(self.helpers.unsigned);
+                    if tail { self.f.return_(); }
+                    return Ok(());
+                }
                 self.emit_expr(cond, false)?;
-                let c = self.temp()?;
-                self.f.local_set(c);
-                let bt = if tail {
-                    BlockType::Empty
-                } else {
-                    BlockType::Result(ValType::I64)
-                };
-                self.f.local_get(c);
-                self.f.i64_const(VAL_TRUE as i64);
-                self.f.i64_eq();
+                self.f.call(self.helpers.boolean);
+                self.f.i32_wrap_i64();
+                let bt = if tail { BlockType::Empty } else { BlockType::Result(ValType::I64) };
                 self.f.if_(bt);
                 self.enter();
                 self.emit_expr(then_branch, tail)?;
                 self.f.else_();
-                // cond==FALSE ? (else-branch of the TRUE test)
-                self.f.local_get(c);
-                self.f.i64_const(VAL_FALSE as i64);
-                self.f.i64_eq();
-                self.f.if_(bt);
-                self.enter();
                 self.emit_expr(else_branch, tail)?;
-                self.f.else_();
-                self.trap_branch(E_TYPE, tail);
                 self.f.end();
                 self.leave();
-                self.f.end();
-                self.leave();
-                self.temp_release(1);
                 if tail {
                     self.f.i64_const(0);
                     self.f.return_();
@@ -2700,11 +2261,6 @@ impl<'a> FC<'a> {
             }
             self.temp_release(1);
         }
-        if self.is_inlined(func_id) {
-            self.emit_inline_target(func_id, env_captures, fields_t, 0, tail, bump_g, bump_end_g)?;
-            self.temp_sp = base_sp;
-            return Ok(());
-        }
         let env_t = self.temp()?;
         self.emit_env_array(env_captures, env_t, bump_g, bump_end_g)?;
         let widx = self.wasm_of(func_id);
@@ -2719,114 +2275,7 @@ impl<'a> FC<'a> {
         Ok(())
     }
 
-    /// Case fallback for excess fields (flen > arity): apply the
-    /// branch body (inlined target frame, non-tail) to the first
-    /// `arity` fields, then apply remaining fields one by one.
-    /// flen < arity traps E_TYPE (partial application of a case
-    /// branch is not materialized; the guest never under-applies).
-    /// Caller is in the `flen != arity` else-branch of the direct
-    /// test, inside a block of the caller's `tail` shape.
-    fn emit_case_direct_fallback(
-        &mut self,
-        direct: &crate::ir::DirectCaseTarget,
-        o: u32,
-        flen_t: u32,
-        tail: bool,
-        bump_g: u32,
-        bump_end_g: u32,
-    ) -> EResult<()> {
-        let bt = if tail {
-            BlockType::Empty
-        } else {
-            BlockType::Result(ValType::I64)
-        };
-        self.f.local_get(flen_t);
-        self.f.i64_const(direct.arity as i64);
-        self.f.i64_gt_s();
-        self.f.if_(bt);
-        self.enter();
-        // env array in caller frame first
-        let env_t = self.temp()?;
-        self.emit_env_array(&direct.captures, env_t, bump_g, bump_end_g)?;
-        let canon = self.alias[direct.func_id as usize];
-        let tf = &self.ir.functions[canon as usize];
-        let saved_locals = std::mem::replace(&mut self.locals, Vec::new());
-        let saved_env = std::mem::replace(&mut self.env_locals, Vec::new());
-        let saved_next = self.next_local;
-        let saved_env_ptr = self.env_ptr_local;
-        let mut new_locals: Vec<u32> = Vec::with_capacity(tf.num_locals as usize);
-        for _ in 0..tf.num_locals {
-            new_locals.push(self.fresh_local());
-        }
-        let mut new_env: Vec<u32> = Vec::with_capacity(tf.env_len as usize);
-        for _ in 0..tf.env_len {
-            new_env.push(self.fresh_local());
-        }
-        self.locals = new_locals;
-        self.env_locals = new_env;
-        self.env_ptr_local = env_t;
-        for j in 0..direct.arity {
-            let l = self.locals[j];
-            self.load64_at(o, 24 + j as i64 * 8);
-            self.f.local_set(l);
-        }
-        let r = self.temp()?;
-        let body = &tf.body;
-        self.emit_expr(body, false)?;
-        self.f.local_set(r);
-        self.locals = saved_locals;
-        self.env_locals = saved_env;
-        self.next_local = saved_next;
-        self.env_ptr_local = saved_env_ptr;
-        self.temp_release(1); // env_t
-        // apply remaining fields j=arity..flen
-        let j_t = self.temp()?;
-        let ft = self.temp()?;
-        self.f.i64_const(direct.arity as i64);
-        self.f.local_set(j_t);
-        self.f.block(BlockType::Empty);
-        self.enter();
-        self.f.loop_(BlockType::Empty);
-        self.enter();
-        self.f.local_get(j_t);
-        self.f.local_get(flen_t);
-        self.f.i64_ge_s();
-        self.f.br_if(1);
-        self.f.local_get(o);
-        self.f.i64_const(24);
-        self.f.i64_add();
-        self.f.local_get(j_t);
-        self.f.i64_const(8);
-        self.f.i64_mul();
-        self.f.i64_add();
-        self.f.i32_wrap_i64();
-        self.f.i64_load(wasm_encoder::MemArg { offset: 0, align: 3, memory_index: 0 });
-        self.f.local_set(ft);
-        self.emit_apply_vals(r, ft);
-        self.f.local_set(r);
-        self.f.local_get(j_t);
-        self.f.i64_const(1);
-        self.f.i64_add();
-        self.f.local_set(j_t);
-        self.f.br(0);
-        self.f.end();
-        self.leave();
-        self.f.end();
-        self.leave();
-        self.temp_release(2); // j_t, ft (r released below)
-        self.f.local_get(r);
-        self.temp_release(1); // r
-        if tail {
-            self.f.return_();
-        }
-        self.f.else_();
-        self.trap_branch(E_TYPE, tail);
-        self.f.end();
-        self.leave();
-        Ok(())
-    }
-
-    /// Excess-fields case fallback for a non-inlined target:
+    /// Excess-fields case fallback for a direct target:
     /// call the target on the first `arity` fields (fields ptr
     /// `o+24` already starts with them), then apply the remaining
     /// fields one by one. Caller is in the `flen > arity` branch.
@@ -2850,40 +2299,16 @@ impl<'a> FC<'a> {
         self.temp_release(1); // env_t
         let r = self.temp()?;
         self.f.local_set(r);
-        let j_t = self.temp()?;
-        let ft = self.temp()?;
-        self.f.i64_const(direct.arity as i64);
-        self.f.local_set(j_t);
-        self.f.block(BlockType::Empty);
-        self.enter();
-        self.f.loop_(BlockType::Empty);
-        self.enter();
-        self.f.local_get(j_t);
-        self.f.local_get(flen_t);
-        self.f.i64_ge_s();
-        self.f.br_if(1);
+        // apply remaining fields via shared excess helper
+        self.f.local_get(r);
         self.f.local_get(o);
-        self.f.i64_const(24);
+        self.f.i64_const(24 + direct.arity as i64 * 8);
         self.f.i64_add();
-        self.f.local_get(j_t);
-        self.f.i64_const(8);
-        self.f.i64_mul();
-        self.f.i64_add();
-        self.f.i32_wrap_i64();
-        self.f.i64_load(wasm_encoder::MemArg { offset: 0, align: 3, memory_index: 0 });
-        self.f.local_set(ft);
-        self.emit_apply_vals(r, ft);
+        self.f.local_get(flen_t);
+        self.f.i64_const(direct.arity as i64);
+        self.f.i64_sub();
+        self.f.call(self.helpers.case_excess);
         self.f.local_set(r);
-        self.f.local_get(j_t);
-        self.f.i64_const(1);
-        self.f.i64_add();
-        self.f.local_set(j_t);
-        self.f.br(0);
-        self.f.end();
-        self.leave();
-        self.f.end();
-        self.leave();
-        self.temp_release(2); // j_t, ft
         self.f.local_get(r);
         self.temp_release(1); // r
         if tail {
@@ -2892,7 +2317,7 @@ impl<'a> FC<'a> {
         Ok(())
     }
 
-    /// Partial-fields case fallback for a non-inlined target
+    /// Partial-fields case fallback for a direct target
     /// (`flen < arity`): materialize the shared curry closure for
     /// the target and apply all fields (result stays a closure).
     fn emit_case_partial(
@@ -2963,6 +2388,17 @@ impl<'a> FC<'a> {
         bump_g: u32,
         bump_end_g: u32,
     ) -> EResult<()> {
+        if let [branch] = branches {
+            if let Some(d) = &branch.direct {
+                if d.arity == 2 && d.captures.is_empty() {
+                    self.emit_expr(scrutinee, false)?;
+                    self.f.i64_const(self.wasm_of(d.func_id) as i64);
+                    if tail { self.f.return_call(self.helpers.pair_case); }
+                    else { self.f.call(self.helpers.pair_case); }
+                    return Ok(());
+                }
+            }
+        }
         let base_sp = self.temp_sp;
         self.emit_expr(scrutinee, false)?;
         let s = self.temp()?;
@@ -2975,53 +2411,14 @@ impl<'a> FC<'a> {
         };
         self.f.block(bt);
         self.enter();
-        // Resolve the constr object pointer `o` once, then dispatch
-        // exactly once. (Previously the dispatch was emitted in all
-        // three paths, triplicating every branch body.)
-        // heap constr fast path?
-        self.f.local_get(s);
-        self.f.i64_const(7);
-        self.f.i64_and();
-        self.f.i64_const(TAG_HEAP as i64);
-        self.f.i64_eq();
-        self.f.if_(BlockType::Empty);
-        self.enter();
-        self.f.local_get(s);
-        self.f.i64_const(-7);
-        self.f.i64_add();
-        self.f.i32_wrap_i64();
-        self.f.i64_load(wasm_encoder::MemArg {
-            offset: 0,
-            align: 3,
-            memory_index: 0,
-        });
-        self.f.i64_const(HEAP_CONSTR as i64);
-        self.f.i64_eq();
-        self.f.if_(BlockType::Empty);
-        self.enter();
-        self.f.local_get(s);
-        self.f.i64_const(-7);
-        self.f.i64_add();
-        self.f.local_set(o);
-        self.f.else_();
-        // coerce
+        // Shared coercion handles the common constructor and cold boxed
+        // representations once, without duplicating checks at every site.
         self.f.local_get(s);
         self.f.i64_const(branches.len() as i64);
         self.f.call(self.helpers.case_coerce);
         self.f.i64_const(-7);
         self.f.i64_add();
         self.f.local_set(o);
-        self.f.end();
-        self.leave();
-        self.f.else_();
-        self.f.local_get(s);
-        self.f.i64_const(branches.len() as i64);
-        self.f.call(self.helpers.case_coerce);
-        self.f.i64_const(-7);
-        self.f.i64_add();
-        self.f.local_set(o);
-        self.f.end();
-        self.leave();
         self.emit_case_dispatch(o, branches, tail, bump_g, bump_end_g)?;
         self.f.end();
         self.leave();
@@ -3080,15 +2477,12 @@ impl<'a> FC<'a> {
         self.enter();
         let branch = &branches[i];
         if let Some(direct) = &branch.direct {
-            // if flen == arity -> direct else fallback
-            self.f.local_get(flen_t);
-            self.f.i64_const(direct.arity as i64);
-            self.f.i64_eq();
-            self.f.if_(bt);
-            self.enter();
-            if self.is_inlined(direct.func_id) {
-                self.emit_inline_target(direct.func_id, &direct.captures, o, 24, tail, bump_g, bump_end_g)?;
-            } else {
+                // if flen == arity -> direct else fallback
+                self.f.local_get(flen_t);
+                self.f.i64_const(direct.arity as i64);
+                self.f.i64_eq();
+                self.f.if_(bt);
+                self.enter();
                 // direct call with fields ptr o+24
                 let env_t = self.temp()?;
                 self.emit_env_array(&direct.captures, env_t, bump_g, bump_end_g)?;
@@ -3103,11 +2497,7 @@ impl<'a> FC<'a> {
                     self.f.call(widx);
                 }
                 self.temp_release(1);
-            }
-            self.f.else_();
-            if self.is_inlined(direct.func_id) {
-                self.emit_case_direct_fallback(direct, o, flen_t, tail, bump_g, bump_end_g)?;
-            } else {
+                self.f.else_();
                 // flen > arity: call target + apply rest.
                 // flen < arity: shared curry closure + apply fields.
                 self.f.local_get(flen_t);
@@ -3120,9 +2510,8 @@ impl<'a> FC<'a> {
                 self.emit_case_partial(direct, o, flen_t, tail, bump_g, bump_end_g)?;
                 self.f.end();
                 self.leave();
-            }
-            self.f.end();
-            self.leave();
+                self.f.end();
+                self.leave();
         } else {
             self.emit_case_fallback(&branch.fallback, o, flen_t, tail)?;
         }
@@ -3134,59 +2523,6 @@ impl<'a> FC<'a> {
         }
         self.f.end();
         self.leave();
-        Ok(())
-    }
-
-    /// Inline a CaseTarget body: fields from constr at `o`.
-    fn emit_inline_target(
-        &mut self,
-        func_id: u32,
-        captures: &[VarRef],
-        o: u32,
-        base_off: i64,
-        tail: bool,
-        bump_g: u32,
-        bump_end_g: u32,
-    ) -> EResult<()> {
-        let canon = self.alias[func_id as usize];
-        let tf = &self.ir.functions[canon as usize];
-        // env array in caller frame first
-        let env_t = self.temp()?;
-        self.emit_env_array(captures, env_t, bump_g, bump_end_g)?;
-        // save frame
-        let saved_locals = std::mem::replace(&mut self.locals, Vec::new());
-        let saved_env = std::mem::replace(&mut self.env_locals, Vec::new());
-        let saved_next = self.next_local;
-        let saved_env_ptr = self.env_ptr_local;
-        // allocate target frame locals
-        let arity = match tf.kind {
-            FuncKind::CaseTarget(a) => a,
-            _ => 0,
-        };
-        let mut new_locals: Vec<u32> = Vec::with_capacity(tf.num_locals as usize);
-        for _ in 0..tf.num_locals {
-            new_locals.push(self.fresh_local());
-        }
-        let mut new_env: Vec<u32> = Vec::with_capacity(tf.env_len as usize);
-        for _ in 0..tf.env_len {
-            new_env.push(self.fresh_local());
-        }
-        self.locals = new_locals;
-        self.env_locals = new_env;
-        self.env_ptr_local = env_t;
-        // load fields into locals 0..arity
-        for j in 0..arity {
-            let l = self.locals[j];
-            self.load64_at(o, base_off + j as i64 * 8);
-            self.f.local_set(l);
-        }
-        let body = &tf.body;
-        self.emit_expr(body, tail)?;
-        self.locals = saved_locals;
-        self.env_locals = saved_env;
-        self.next_local = saved_next;
-        self.env_ptr_local = saved_env_ptr;
-        self.temp_release(1);
         Ok(())
     }
 
@@ -3210,49 +2546,12 @@ impl<'a> FC<'a> {
         };
         self.f.block(bt);
         self.enter();
-        // Resolve `o` once, dispatch once (see emit_case).
-        self.f.local_get(s);
-        self.f.i64_const(7);
-        self.f.i64_and();
-        self.f.i64_const(TAG_HEAP as i64);
-        self.f.i64_eq();
-        self.f.if_(BlockType::Empty);
-        self.enter();
-        self.f.local_get(s);
-        self.f.i64_const(-7);
-        self.f.i64_add();
-        self.f.i32_wrap_i64();
-        self.f.i64_load(wasm_encoder::MemArg {
-            offset: 0,
-            align: 3,
-            memory_index: 0,
-        });
-        self.f.i64_const(HEAP_CONSTR as i64);
-        self.f.i64_eq();
-        self.f.if_(BlockType::Empty);
-        self.enter();
-        self.f.local_get(s);
-        self.f.i64_const(-7);
-        self.f.i64_add();
-        self.f.local_set(o);
-        self.f.else_();
         self.f.local_get(s);
         self.f.i64_const(branches.len() as i64);
         self.f.call(self.helpers.case_coerce);
         self.f.i64_const(-7);
         self.f.i64_add();
         self.f.local_set(o);
-        self.f.end();
-        self.leave();
-        self.f.else_();
-        self.f.local_get(s);
-        self.f.i64_const(branches.len() as i64);
-        self.f.call(self.helpers.case_coerce);
-        self.f.i64_const(-7);
-        self.f.i64_add();
-        self.f.local_set(o);
-        self.f.end();
-        self.leave();
         self.emit_inline_dispatch(o, branches, tail)?;
         self.f.end();
         self.leave();
@@ -4653,19 +3952,12 @@ fn helper_mag_divmod(mag_cmp_idx: u32, mag_sub_idx: u32, trap_idx: u32) -> FB {
     f
 }
 
-fn helper_cmp_int(to_mag_idx: u32, mag_cmp_idx: u32, alloc_idx: u32) -> FB {
-    // (a,b) -> -1/0/1 ; locals 2=abuf,3=bbuf,4=sa,5=na,6=sb,7=nb,8=c,9=saved_bump
-    // Scratch buffers are bump-allocated per call; restore the bump
-    // pointer at every return so compares do not leak arena space
-    // (the result is a plain i64, never a heap Val).
-    let mut f = FB::new(vec![(8, ValType::I64)]);
-    f.global_get(BUMP_G);
-    f.local_set(9);
-    f.i64_const((MAX_MAG_LIMBS * 4) as i64);
-    f.call(alloc_idx);
+fn helper_cmp_int(to_mag_idx: u32, mag_cmp_idx: u32) -> FB {
+    // (a,b) -> -1/0/1. Both operands are consumed before returning.
+    let mut f = FB::new(vec![(7, ValType::I64)]);
+    f.i64_const(MAG_A as i64);
     f.local_set(2);
-    f.i64_const((MAX_MAG_LIMBS * 4) as i64);
-    f.call(alloc_idx);
+    f.i64_const(MAG_B as i64);
     f.local_set(3);
     f.local_get(0);
     f.local_get(2);
@@ -4689,18 +3981,12 @@ fn helper_cmp_int(to_mag_idx: u32, mag_cmp_idx: u32, alloc_idx: u32) -> FB {
     f.else_();
     f.i64_const(-1);
     f.end();
-    f.local_set(8);
-    f.local_get(9);
-    f.global_set(BUMP_G);
-    f.local_get(8);
     f.return_();
     f.end();
     f.local_get(4);
     f.i64_const(0);
     f.i64_eq();
     f.if_(BlockType::Empty);
-    f.local_get(9);
-    f.global_set(BUMP_G);
     f.i64_const(0);
     f.return_();
     f.end();
@@ -4709,14 +3995,8 @@ fn helper_cmp_int(to_mag_idx: u32, mag_cmp_idx: u32, alloc_idx: u32) -> FB {
     f.local_get(3);
     f.local_get(7);
     f.call(mag_cmp_idx);
-    f.local_set(8);
-    f.local_get(8);
     f.local_get(4);
     f.i64_mul();
-    f.local_set(8);
-    f.local_get(9);
-    f.global_set(BUMP_G);
-    f.local_get(8);
     f
 }
 
@@ -6716,7 +5996,7 @@ fn helper_ser_data(
     f.local_get(13);
     f.i64_const(3);
     f.i64_and();
-    f.i64_const(3);
+    f.i64_const(8);
     f.i64_mul();
     f.i64_shr_u();
     f.i64_const(255);
@@ -6844,6 +6124,30 @@ impl SB {
         self.f.local_get(v);
         let idx = self.ctx.int_to_i64;
         self.f.call(idx);
+        self.f.local_set(d);
+        d
+    }
+    /// Decode a Bool Val (VAL_TRUE/VAL_FALSE) to a raw 0/1 temp,
+    /// trapping E_TYPE on any other value (mirrors native `as_bool`
+    /// and `helper_boolean`). Bool Vals are not integers: feeding
+    /// them to `to_i64` traps E_NOT_INT.
+    fn to_bool(&mut self, v: u32) -> u32 {
+        let d = self.temp();
+        self.f.local_get(v);
+        self.f.i64_const(VAL_TRUE as i64);
+        self.f.i64_eq();
+        self.f.if_(BlockType::Result(ValType::I64));
+        self.f.i64_const(1);
+        self.f.else_();
+        self.f.local_get(v);
+        self.f.i64_const(VAL_FALSE as i64);
+        self.f.i64_eq();
+        self.f.if_(BlockType::Result(ValType::I64));
+        self.f.i64_const(0);
+        self.f.else_();
+        self.trap(E_TYPE);
+        self.f.end();
+        self.f.end();
         self.f.local_set(d);
         d
     }
@@ -8222,8 +7526,8 @@ fn slow_bs_cmp_op(sb: &mut SB) {
 }
 
 fn slow_int_to_bs(sb: &mut SB) {
-    // args: 1=bigEndian(0/1 fixnum), 2=len, 3=value
-    let be = sb.to_i64(1);
+    // args: 1=bigEndian(Bool), 2=len, 3=value
+    let be = sb.to_bool(1);
     let req = sb.to_i64(2);
     sb.f.local_get(req);
     sb.f.i64_const(0);
@@ -8371,7 +7675,7 @@ fn slow_int_to_bs(sb: &mut SB) {
     sb.f.local_get(j);
     sb.f.i64_const(3);
     sb.f.i64_and();
-    sb.f.i64_const(3);
+    sb.f.i64_const(8);
     sb.f.i64_mul();
     sb.f.i64_shr_u();
     sb.f.i64_const(255);
@@ -8410,8 +7714,8 @@ fn slow_int_to_bs(sb: &mut SB) {
 }
 
 fn slow_bs_to_int(sb: &mut SB) {
-    // args: 1=bigEndian, 2=bs
-    let be = sb.to_i64(1);
+    // args: 1=bigEndian(Bool), 2=bs
+    let be = sb.to_bool(1);
     let o = sb.check_heap(2, HEAP_BYTESTRING as i64);
     let len = sb.load_at(o, 8);
     let buf = sb.alloc_const(4 * 4200);
@@ -8467,7 +7771,7 @@ fn slow_bs_to_int(sb: &mut SB) {
     sb.f.local_get(mpos);
     sb.f.i64_const(3);
     sb.f.i64_and();
-    sb.f.i64_const(3);
+    sb.f.i64_const(8);
     sb.f.i64_mul();
     sb.f.i64_shl();
     sb.f.i64_or();
@@ -8496,8 +7800,8 @@ fn slow_bs_to_int(sb: &mut SB) {
 }
 
 fn slow_bs_bitwise(sb: &mut SB) {
-    // args: 1=padBool, 2=a, 3=b ; op from id
-    let pad = sb.to_i64(1);
+    // args: 1=padBool(Bool), 2=a, 3=b ; op from id
+    let pad = sb.to_bool(1);
     let oa = sb.check_heap(2, HEAP_BYTESTRING as i64);
     let ob = sb.check_heap(3, HEAP_BYTESTRING as i64);
     let la = sb.load_at(oa, 8);
@@ -8859,10 +8163,10 @@ fn slow_read_bit(sb: &mut SB) {
 }
 
 fn slow_write_bits(sb: &mut SB) {
-    // args: 1=bs, 2=listOfIndices, 3=bit(0/1)
+    // args: 1=bs, 2=listOfIndices, 3=bit(Bool)
     let o = sb.check_heap(1, HEAP_BYTESTRING as i64);
     let len = sb.load_at(o, 8);
-    let bitv = sb.to_i64(3);
+    let bitv = sb.to_bool(3);
     sb.f.local_get(bitv);
     sb.f.i64_const(0);
     sb.f.i64_lt_s();
@@ -8887,7 +8191,7 @@ fn slow_write_bits(sb: &mut SB) {
     let cur = sb.load_at(lo, 16);
     sb.f.local_get(cur);
     sb.f.i64_const(0);
-    sb.f.i64_eq();
+    sb.f.i64_ne();
     sb.f.if_(BlockType::Empty);
     // walk list: while cur != 0 { idx = load64(cur) -> to_i64 via int_to_i64 call on the fly; validate; set/clear bit; cur=load64(cur+8) }
     // Note: idx Val in local via load; conversion needs call: use sb.to_i64 on a temp holding Val.
@@ -10896,19 +10200,26 @@ fn slow_mem_store(sb: &mut SB) {
 }
 
 fn slow_range_ok(sb: &mut SB, base: u32, len: u32) -> u32 {
+    // Check subtraction only after independently bounding base. Adding two
+    // nonnegative i64 inputs can wrap and must not admit runtime-heap access
+    // when the memory instruction later truncates them to i32.
     let ok = sb.temp();
     sb.f.local_get(base);
     sb.f.i64_const(0);
     sb.f.i64_ge_s();
+    sb.f.local_get(base);
+    sb.f.i64_const(sb.ctx.guest_mem as i64);
+    sb.f.i64_le_u();
+    sb.f.i32_and();
     sb.f.local_get(len);
     sb.f.i64_const(0);
     sb.f.i64_ge_s();
     sb.f.i32_and();
-    sb.f.local_get(base);
     sb.f.local_get(len);
-    sb.f.i64_add();
     sb.f.i64_const(sb.ctx.guest_mem as i64);
-    sb.f.i64_le_s();
+    sb.f.local_get(base);
+    sb.f.i64_sub();
+    sb.f.i64_le_u();
     sb.f.i32_and();
     sb.f.i64_extend_i32_u();
     sb.f.local_set(ok);
@@ -11265,90 +10576,20 @@ fn slow_ffi_write(sb: &mut SB) {
 // Module assembly.
 // ---------------------------------------------------------------------
 
-fn count_inline_locals(
-    e: &IrExpr,
-    ir: &IrModule,
-    plan: &Plan,
-    depth: usize,
-) -> usize {
-    if depth == 0 {
-        return 0;
-    }
-    fn mx(parts: impl Iterator<Item = usize>) -> usize {
-        parts.max().unwrap_or(0)
-    }
-    match e {
-        IrExpr::Let { rhs, body, .. } => mx([
-            count_inline_locals(rhs, ir, plan, depth),
-            count_inline_locals(body, ir, plan, depth),
-        ].into_iter()),
-        IrExpr::AddSteps { inner, .. } => count_inline_locals(inner, ir, plan, depth),
-        IrExpr::Apply { func, arg } => mx([
-            count_inline_locals(func, ir, plan, depth),
-            count_inline_locals(arg, ir, plan, depth),
-        ].into_iter()),
-        IrExpr::Force { expr } => count_inline_locals(expr, ir, plan, depth),
-        IrExpr::SaturatedBuiltin { args, .. } => {
-            mx(args.iter().map(|a| count_inline_locals(a, ir, plan, depth)))
-        }
-        IrExpr::IfThenElse { cond, then_branch, else_branch, .. } => mx([
-            count_inline_locals(cond, ir, plan, depth),
-            count_inline_locals(then_branch, ir, plan, depth),
-            count_inline_locals(else_branch, ir, plan, depth),
-        ].into_iter()),
-        IrExpr::ChooseList { list, nil_branch, cons_branch, .. } => mx([
-            count_inline_locals(list, ir, plan, depth),
-            count_inline_locals(nil_branch, ir, plan, depth),
-            count_inline_locals(cons_branch, ir, plan, depth),
-        ].into_iter()),
-        IrExpr::Constr { fields, .. } => {
-            mx(fields.iter().map(|f| count_inline_locals(f, ir, plan, depth)))
-        }
-        IrExpr::Case { scrutinee, branches } => {
-            let mut best = count_inline_locals(scrutinee, ir, plan, depth);
-            for b in branches {
-                best = best.max(count_inline_locals(&b.fallback, ir, plan, depth));
-                if let Some(d) = &b.direct {
-                    let canon = plan.alias[d.func_id as usize];
-                    if plan.inline_case.contains(&canon) {
-                        let tf = &ir.functions[canon as usize];
-                        let need = tf.env_len as usize
-                            + tf.num_locals as usize
-                            + count_inline_locals(&tf.body, ir, plan, depth - 1);
-                        best = best.max(need);
-                    }
-                }
-            }
-            best
-        }
-        IrExpr::InlineCase { scrutinee, branches } => {
-            let mut best = count_inline_locals(scrutinee, ir, plan, depth);
-            for b in branches {
-                best = best.max(count_inline_locals(&b.body, ir, plan, depth));
-                if let Some(f) = &b.fallback {
-                    best = best.max(count_inline_locals(f, ir, plan, depth));
-                }
-            }
-            best
-        }
-        IrExpr::LoopContinue { args, .. } | IrExpr::CallLoop { args, .. } => {
-            mx(args.iter().map(|a| count_inline_locals(a, ir, plan, depth)))
-        }
-        IrExpr::CallCaseTarget { func_id, .. } => {
-            let canon = plan.alias[*func_id as usize];
-            if plan.inline_case.contains(&canon) {
-                let tf = &ir.functions[canon as usize];
-                tf.env_len as usize
-                    + tf.num_locals as usize
-                    + count_inline_locals(&tf.body, ir, plan, depth - 1)
-            } else {
-                0
-            }
-        }
-        _ => 0,
-    }
-}
-const FC_TEMPS: usize = 48;
+// Reuse the exact fast/slow implementation for these measured large sites.
+const SHARED_BUILTINS: &[Builtin] = &[
+    Builtin::I32Add, Builtin::I32Sub, Builtin::I32Mul, Builtin::I32And,
+    Builtin::I32Or, Builtin::I32Xor, Builtin::I32Shl, Builtin::I32ShrU,
+    Builtin::I32Sar, Builtin::I32DivS, Builtin::I32DivU, Builtin::I32RemS,
+    Builtin::I32RemU, Builtin::FixedMul16, Builtin::FixedDiv16,
+    Builtin::MemLoadI8, Builtin::MemLoadU8, Builtin::MemLoadI16,
+    Builtin::MemLoadU16, Builtin::MemLoadI32, Builtin::MemLoadU32,
+    Builtin::MemLoadI64, Builtin::MemStore8, Builtin::MemStore16,
+    Builtin::MemStore32, Builtin::MemStore64,
+    Builtin::F64Add, Builtin::F64Sub, Builtin::F64Mul, Builtin::F64Div, Builtin::F64Lt,
+];
+
+const FC_TEMPS: usize = 384;
 
 fn emit_user_func(
     ir: &IrModule,
@@ -11358,6 +10599,27 @@ fn emit_user_func(
     canon_id: u32,
     guest_mem: u64,
 ) -> EResult<FB> {
+    // Measure the temporary high-water mark before assigning final local
+    // indices. A fixed 384-slot pool bloated every engine stack frame,
+    // even though most functions need fewer than twenty temporaries.
+    let (_, needed) = emit_user_func_sized(
+        ir, plan, helpers, const_vals, canon_id, guest_mem, FC_TEMPS,
+    )?;
+    let (body, _) = emit_user_func_sized(
+        ir, plan, helpers, const_vals, canon_id, guest_mem, needed,
+    )?;
+    Ok(body)
+}
+
+fn emit_user_func_sized(
+    ir: &IrModule,
+    plan: &Plan,
+    helpers: Helpers,
+    const_vals: &[i64],
+    canon_id: u32,
+    guest_mem: u64,
+    temp_capacity: usize,
+) -> EResult<(FB, usize)> {
     let func = &ir.functions[canon_id as usize];
     let (nparams, arity): (u32, usize) = match func.kind {
         FuncKind::Closure => (2, 0),
@@ -11366,17 +10628,19 @@ fn emit_user_func(
         FuncKind::Loop(a) => (1 + a as u32, a),
         FuncKind::Entry => (1, 0),
     };
-    let inline_pool = count_inline_locals(&func.body, ir, plan, 12) as u32;
-    let env_len = func.env_len;
-    let declared: u32 = env_len + func.num_locals + FC_TEMPS as u32 + 2 + inline_pool;
+    let declared = func.num_locals + temp_capacity as u32;
     let mut f = FB::new(vec![(declared, ValType::I64)]);
+    if let Some(&(closure, tree)) = plan.static_trees.get(&canon_id) {
+        f.local_get(1);
+        f.i64_const(closure);
+        f.i64_eq();
+        f.if_(BlockType::Empty);
+        f.i64_const(tree);
+        f.return_();
+        f.end();
+    }
     // locals mapping
     let mut next: u32 = nparams;
-    let mut env_locals: Vec<u32> = Vec::with_capacity(env_len as usize);
-    for _ in 0..env_len {
-        env_locals.push(next);
-        next += 1;
-    }
     let mut locals: Vec<u32> = Vec::with_capacity(func.num_locals as usize);
     match func.kind {
         FuncKind::Closure => {
@@ -11419,10 +10683,8 @@ fn emit_user_func(
         }
     }
     let temps_start = next;
-    let temps: Vec<u32> = (0..FC_TEMPS as u32).map(|k| temps_start + k).collect();
-    next += FC_TEMPS as u32;
-    let alloc_t0 = next;
-    next += 2;
+    let temps: Vec<u32> = (0..temp_capacity as u32).map(|k| temps_start + k).collect();
+
     let loop_params: Vec<u32> = match func.kind {
         FuncKind::Loop(a) => (0..a).map(|j| locals[j]).collect(),
         _ => Vec::new(),
@@ -11435,36 +10697,34 @@ fn emit_user_func(
         helpers,
         const_vals,
         locals,
-        env_locals,
         env_ptr_local: 0,
-        next_local: next,
         temps,
         temp_sp: 0,
-        alloc_t0,
+        temp_max: 0,
         open: 0,
         loop_open: None,
         loop_params,
         cur_func: canon_id,
         guest_mem,
+        outline_builtins: true,
     };
     match func.kind {
         FuncKind::Loop(_) => {
-            fc.f.block(BlockType::Result(ValType::I64));
-            fc.open += 1;
             fc.f.loop_(BlockType::Empty);
             fc.open += 1;
             fc.loop_open = Some(fc.open);
-            fc.emit_expr(&func.body, false)?;
-            fc.f.br(1);
+            // LoopContinue branches to this header. All other terminal
+            // expressions must retain tail position, including calls
+            // reached through continuation targets.
+            fc.emit_expr(&func.body, true)?;
             fc.f.end();
-            fc.f.i64_const(0);
-            fc.f.end();
+            fc.f.unreachable();
         }
         _ => {
             fc.emit_expr(&func.body, true)?;
         }
     }
-    Ok(fc.f)
+    Ok((fc.f, fc.temp_max))
 }
 
 pub fn compile_program_to_wasm(p: &Program) -> Result<Vec<u8>, WasmBackendError> {
@@ -11473,10 +10733,29 @@ pub fn compile_program_to_wasm(p: &Program) -> Result<Vec<u8>, WasmBackendError>
 }
 
 pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
-    let plan = plan(ir);
-    let const_base = GUEST_MEM_SIZE;
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = std::env::var_os("UPLCRANE_PROFILE").map(|_| std::time::Instant::now());
+    let mut plan = plan(ir);
+    #[cfg(not(target_arch = "wasm32"))]
+    let emission_started = started.map(|start| {
+        eprintln!("plan_ms={} functions={}", start.elapsed().as_millis(), plan.func_of_wasm.len());
+        std::time::Instant::now()
+    });
+    let const_base = CONST_BASE;
     let mut cb = ConstBuilder::new(const_base);
     let const_vals: Vec<i64> = ir.constants.iter().map(|c| cb.constant(c)).collect();
+    for &cid in &plan.func_of_wasm {
+        let f = &ir.functions[cid as usize];
+        if f.kind == FuncKind::Closure && f.env_len == 0 && matches!(f.body, IrExpr::Constr { .. }) {
+            let start = cb.img.len();
+            let closure = cb.words(&[plan.wasm_of[&cid] as i64, 0]) as i64 | TAG_CLOSURE as i64;
+            if let Some(tree) = static_tree(&mut cb, &plan, &f.body, f.param, closure) {
+                plan.static_trees.insert(cid, (closure, tree));
+            } else {
+                cb.img.truncate(start);
+            }
+        }
+    }
     let const_img = std::mem::take(&mut cb.img);
     let arena_base = (const_base + const_img.len() as u64 + PAGE - 1) / PAGE * PAGE;
     let arena_end = arena_base + ARENA_SIZE;
@@ -11490,7 +10769,8 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         "from_mag", "mag_cmp", "mag_add", "mag_sub", "mag_mul", "mag_divmod",
         "arity_of", "int_to_i64", "data_eq", "cbor_head", "ser_data",
         "add_int", "sub_int", "mul_int", "div_int", "mod_int", "quot_int",
-        "rem_int", "eq_int", "lt_int", "le_int", "case_fallback", "case_curry",
+        "rem_int", "eq_int", "lt_int", "le_int", "case_fallback", "case_curry", "case_excess",
+        "add_fast", "sub_fast", "mul_fast", "div_fast", "mod_fast", "quot_fast", "rem_fast", "apply", "reclaim", "pair_case", "boolean", "unsigned",
     ];
     let hidx = |name: &str| -> u32 {
         n_user + hnames.iter().position(|n| *n == name).unwrap() as u32
@@ -11531,8 +10811,22 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         le_int: hidx("le_int"),
         case_fallback: hidx("case_fallback"),
         case_curry: hidx("case_curry"),
+        case_excess: hidx("case_excess"),
+        add_fast: hidx("add_fast"),
+        sub_fast: hidx("sub_fast"),
+        mul_fast: hidx("mul_fast"),
+        div_fast: hidx("div_fast"),
+        mod_fast: hidx("mod_fast"),
+        quot_fast: hidx("quot_fast"),
+        rem_fast: hidx("rem_fast"),
+        saturated_base: n_user + hnames.len() as u32,
+        apply: hidx("apply"),
+        reclaim: hidx("reclaim"),
+        pair_case: hidx("pair_case"),
+        boolean: hidx("boolean"),
+        unsigned: hidx("unsigned"),
     };
-    let n_helpers = hnames.len() as u32;
+    let n_helpers = hnames.len() as u32 + SHARED_BUILTINS.len() as u32;
     let n_table = n_user + n_helpers;
     let export_base = n_table;
     let exp_idx = |k: u32| export_base + k;
@@ -11645,9 +10939,25 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         TY_CLOSURE,        // le_int
         tys.mem_cmp,       // case_fallback (i64,i64,i64)->i64 shape
         TY_CLOSURE,        // case_curry
+        tys.mem_cmp,       // case_excess (i64,i64,i64)->i64
+        TY_CLOSURE,        // add_fast
+        TY_CLOSURE,        // sub_fast
+        TY_CLOSURE,        // mul_fast
+        TY_CLOSURE,        // div_fast
+        TY_CLOSURE,        // mod_fast
+        TY_CLOSURE,        // quot_fast
+        TY_CLOSURE,        // rem_fast
+        TY_CLOSURE, // generic non-tail apply
+        TY_CLOSURE, // reclaim result/arena checkpoint
+        TY_CLOSURE, // pair_case
+        TY_DELAY,   // boolean
+        TY_DELAY,   // unsigned
     ];
     for t in &helper_tys {
         func_sec.function(*t);
+    }
+    for b in SHARED_BUILTINS {
+        func_sec.function(match b.arity() { 1 => TY_DELAY, 2 => TY_CLOSURE, _ => unreachable!() });
     }
     // exports: run_entry, init, tick, fb_info, arena_reset, arena_watermark,
     // key_down, key_up, key_mask, last_error
@@ -11746,6 +11056,10 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         let fun = emit_user_func(ir, &plan, helpers, &const_vals, cid, GUEST_MEM_SIZE)?;
         code_sec.function(&fun.finish());
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(start) = emission_started {
+        eprintln!("emit_ms={} user_code_bytes={}", start.elapsed().as_millis(), code_sec.byte_len());
+    }
     // helpers in order
     code_sec.function(&helper_alloc(helpers.trap).finish());
     code_sec.function(&helper_trap().finish());
@@ -11773,7 +11087,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
     code_sec.function(&helper_case_coerce(helpers.alloc, helpers.trap).finish());
     code_sec.function(&helper_make_builtin(helpers.alloc).finish());
     code_sec.function(&helper_bi_from_i64(helpers.alloc).finish());
-    code_sec.function(&helper_cmp_int(helpers.to_mag, helpers.mag_cmp, helpers.alloc).finish());
+    code_sec.function(&helper_cmp_int(helpers.to_mag, helpers.mag_cmp).finish());
     code_sec.function(&helper_bs_cmp(helpers.trap).finish());
     code_sec.function(&helper_mem_cmp().finish());
     code_sec.function(&helper_to_mag(helpers.trap).finish());
@@ -11800,18 +11114,46 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         helpers.cbor_head,
         helpers.ser_data,
     ).finish());
-    code_sec.function(&helper_add_sub_mul(0, helpers.alloc, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_mul).finish());
-    code_sec.function(&helper_add_sub_mul(1, helpers.alloc, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_mul).finish());
-    code_sec.function(&helper_add_sub_mul(2, helpers.alloc, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_mul).finish());
-    code_sec.function(&helper_divmod_kind(0, helpers.alloc, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
-    code_sec.function(&helper_divmod_kind(1, helpers.alloc, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
-    code_sec.function(&helper_divmod_kind(2, helpers.alloc, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
-    code_sec.function(&helper_divmod_kind(3, helpers.alloc, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
+    code_sec.function(&helper_add_sub_mul(0, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_mul).finish());
+    code_sec.function(&helper_add_sub_mul(1, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_mul).finish());
+    code_sec.function(&helper_add_sub_mul(2, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_mul).finish());
+    code_sec.function(&helper_divmod_kind(0, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
+    code_sec.function(&helper_divmod_kind(1, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
+    code_sec.function(&helper_divmod_kind(2, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
+    code_sec.function(&helper_divmod_kind(3, helpers.trap, helpers.to_mag, helpers.from_mag, helpers.mag_cmp, helpers.mag_add, helpers.mag_sub, helpers.mag_divmod).finish());
     code_sec.function(&helper_int_cmp_wrap(0, helpers.cmp_int).finish());
     code_sec.function(&helper_int_cmp_wrap(1, helpers.cmp_int).finish());
     code_sec.function(&helper_int_cmp_wrap(2, helpers.cmp_int).finish());
     code_sec.function(&helper_case_fallback(helpers.apply_slow).finish());
     code_sec.function(&helper_case_curry(helpers.case_curry, helpers.alloc).finish());
+    code_sec.function(&helper_case_excess(helpers.apply_slow).finish());
+    code_sec.function(&helper_addsub_fast(true, helpers.add_int).finish());
+    code_sec.function(&helper_addsub_fast(false, helpers.sub_int).finish());
+    code_sec.function(&helper_mul_fast(helpers.mul_int).finish());
+    code_sec.function(&helper_divmod_fast(0, helpers.div_int).finish());
+    code_sec.function(&helper_divmod_fast(1, helpers.mod_int).finish());
+    code_sec.function(&helper_divmod_fast(2, helpers.quot_int).finish());
+    code_sec.function(&helper_divmod_fast(3, helpers.rem_int).finish());
+    code_sec.function(&helper_apply(helpers.apply_slow, helpers.reclaim).finish());
+    code_sec.function(&helper_reclaim().finish());
+    code_sec.function(&helper_pair_case(helpers).finish());
+    code_sec.function(&helper_boolean(helpers.trap).finish());
+    code_sec.function(&helper_unsigned(helpers).finish());
+    for &builtin in SHARED_BUILTINS {
+        let arity = builtin.arity() as u32;
+        let mut fc = FC {
+            f: FB::new(vec![(32, ValType::I64)]), ir, plan: &plan,
+            alias: &plan.alias, helpers, const_vals: &const_vals,
+            locals: (0..arity).collect(), env_ptr_local: 0,
+            temps: (arity..arity + 32).collect(), temp_sp: 0, temp_max: 0,
+            open: 0, loop_open: None, loop_params: vec![], cur_func: u32::MAX,
+            guest_mem: GUEST_MEM_SIZE,
+            outline_builtins: false,
+        };
+        let args: Vec<_> = (0..arity).map(|i| IrExpr::Var(VarRef::Local(i))).collect();
+        fc.emit_saturated(builtin, &args, BUMP_G, BUMP_END_G)?;
+        code_sec.function(&fc.f.finish());
+    }
     // exports
     let entry_wasm = plan.wasm_of[&plan.alias[ir.entry as usize]];
     code_sec.function(&export_run_entry(entry_wasm).finish());
@@ -11967,6 +11309,10 @@ fn export_init(
     h_load64(&mut f, obj, 56);
     f.global_set(KEYUP_G);
     f.end();
+    // The retained roots are now installed. init's result is ignored,
+    // and guest stores cannot retain runtime heap pointers.
+    f.global_get(BUMP_G);
+    f.global_set(WATERMARK_G);
     // args = Constr 0 [fix(wad_ptr), fix(wad_len)]
     f.i64_const(40);
     f.call(alloc_idx);
@@ -12007,8 +11353,8 @@ fn export_init(
     f.local_set(fv);
     exp_apply(&mut f, fv, args_val, apply_slow_idx);
     f.drop();
-    f.global_get(BUMP_G);
-    f.global_set(WATERMARK_G);
+    f.global_get(WATERMARK_G);
+    f.global_set(BUMP_G);
     f.i32_const(0);
     f
 }
@@ -12169,7 +11515,6 @@ struct IB {
     f: FB,
     next: u32,
     trap: u32,
-    alloc: u32,
     to_mag: u32,
     from_mag: u32,
 }
@@ -12179,11 +11524,9 @@ impl IB {
         self.next += 1;
         t
     }
-    fn alloc_buf(&mut self, bytes: i64) -> u32 {
+    fn scratch(&mut self, address: u64) -> u32 {
         let d = self.temp();
-        self.f.i64_const(bytes);
-        let a = self.alloc;
-        self.f.call(a);
+        self.f.i64_const(address as i64);
         self.f.local_set(d);
         d
     }
@@ -12217,7 +11560,6 @@ impl IB {
 
 fn helper_add_sub_mul(
     kind: u32,
-    alloc_idx: u32,
     trap_idx: u32,
     to_mag_idx: u32,
     from_mag_idx: u32,
@@ -12230,7 +11572,6 @@ fn helper_add_sub_mul(
         f: FB::new(vec![(40, ValType::I64)]),
         next: 2,
         trap: trap_idx,
-        alloc: alloc_idx,
         to_mag: to_mag_idx,
         from_mag: from_mag_idx,
     };
@@ -12320,9 +11661,9 @@ fn helper_add_sub_mul(
     }
     ib.f.end();
     // bigint path
-    let abuf = ib.alloc_buf(256);
-    let bbuf = ib.alloc_buf(256);
-    let obuf = ib.alloc_buf(512);
+    let abuf = ib.scratch(MAG_A);
+    let bbuf = ib.scratch(MAG_B);
+    let obuf = ib.scratch(MAG_OUT);
     let (sa, na) = ib.to_mag(0, abuf);
     let (sbv, nb) = ib.to_mag(1, bbuf);
     if kind == 2 {
@@ -12419,7 +11760,6 @@ fn helper_add_sub_mul(
 
 fn helper_divmod_kind(
     kind: u32,
-    alloc_idx: u32,
     trap_idx: u32,
     to_mag_idx: u32,
     from_mag_idx: u32,
@@ -12433,7 +11773,6 @@ fn helper_divmod_kind(
         f: FB::new(vec![(40, ValType::I64)]),
         next: 2,
         trap: trap_idx,
-        alloc: alloc_idx,
         to_mag: to_mag_idx,
         from_mag: from_mag_idx,
     };
@@ -12463,6 +11802,20 @@ fn helper_divmod_kind(
     ib.f.i64_const(1);
     ib.f.i64_shr_s();
     ib.f.local_set(braw);
+    // div/quot edge: araw==MIN_FIXNUM && braw==-1 would overflow the
+    // fixnum encoding; fall through to the bigint path for it.
+    let dm_guarded = kind == 0 || kind == 2;
+    if dm_guarded {
+        ib.f.local_get(araw);
+        ib.f.i64_const(MIN_FIXNUM);
+        ib.f.i64_eq();
+        ib.f.local_get(braw);
+        ib.f.i64_const(-1);
+        ib.f.i64_eq();
+        ib.f.i32_and();
+        ib.f.i32_eqz();
+        ib.f.if_(BlockType::Empty);
+    }
     match kind {
         2 => {
             // quot trunc
@@ -12547,13 +11900,16 @@ fn helper_divmod_kind(
             ib.f.return_();
         }
     }
+    if dm_guarded {
+        ib.f.end();
+    }
     ib.f.end();
     // bigint path (mirrors slow_divmod)
-    let abuf = ib.alloc_buf(256);
-    let bbuf = ib.alloc_buf(256);
-    let qbuf = ib.alloc_buf(512);
-    let rbuf = ib.alloc_buf(512);
-    let obuf = ib.alloc_buf(512);
+    let abuf = ib.scratch(MAG_A);
+    let bbuf = ib.scratch(MAG_B);
+    let qbuf = ib.scratch(MAG_Q);
+    let rbuf = ib.scratch(MAG_R);
+    let obuf = ib.scratch(MAG_OUT);
     let (sa, na) = ib.to_mag(0, abuf);
     let (sbv, nb) = ib.to_mag(1, bbuf);
     ib.f.local_get(sbv);
@@ -12634,7 +11990,7 @@ fn helper_divmod_kind(
         ib.f.i64_const(0);
         ib.f.i64_ne();
         ib.f.if_(BlockType::Empty);
-        let onebuf = ib.alloc_buf(256);
+        let onebuf = ib.scratch(MAG_ONE);
         ib.f.local_get(onebuf);
         ib.f.i32_wrap_i64();
         ib.f.i32_const(1);
@@ -12690,6 +12046,27 @@ fn helper_divmod_kind(
 fn helper_int_cmp_wrap(kind: u32, cmp_idx: u32) -> FB {
     // kind 0=eq 1=lt 2=le ; (a,b)->bool Val via cmp_int
     let mut f = FB::new(vec![(1, ValType::I64)]);
+    // fixnum fast path (encoded order matches raw order)
+    f.local_get(0);
+    f.local_get(1);
+    f.i64_or();
+    f.i64_const(1);
+    f.i64_and();
+    f.i64_const(0);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    f.i64_const(VAL_TRUE as i64);
+    f.i64_const(VAL_FALSE as i64);
+    f.local_get(0);
+    f.local_get(1);
+    match kind {
+        0 => f.i64_eq(),
+        1 => f.i64_lt_s(),
+        _ => f.i64_le_s(),
+    };
+    f.select();
+    f.return_();
+    f.end();
     f.local_get(0);
     f.local_get(1);
     f.call(cmp_idx);
@@ -12704,6 +12081,418 @@ fn helper_int_cmp_wrap(kind: u32, cmp_idx: u32) -> FB {
         _ => f.i64_le_s(),
     };
     f.select();
+    f
+}
+
+// Small fixnum-fast-path wrappers around the bigint slow helpers.
+// Sites call these instead of inlining the fast path; the wrappers
+// are small enough for engine inlining while keeping each call site
+// a single call instruction. kind for divmod: 0=div 1=mod 2=quot 3=rem.
+fn h_cond_both_fix(f: &mut FB) {
+    f.local_get(0);
+    f.local_get(1);
+    f.i64_or();
+    f.i64_const(1);
+    f.i64_and();
+    f.i64_const(0);
+    f.i64_eq();
+}
+fn h_raw(f: &mut FB, v: u32) {
+    f.local_get(v);
+    f.i64_const(1);
+    f.i64_shr_s();
+}
+fn h_slow2(f: &mut FB, slow_idx: u32) {
+    f.local_get(0);
+    f.local_get(1);
+    f.call(slow_idx);
+}
+fn helper_addsub_fast(is_add: bool, slow_idx: u32) -> FB {
+    // locals: 2=r
+    let mut f = FB::new(vec![(1, ValType::I64)]);
+    h_cond_both_fix(&mut f);
+    f.if_(BlockType::Empty);
+    f.local_get(0);
+    f.local_get(1);
+    if is_add { f.i64_add(); } else { f.i64_sub(); }
+    f.local_set(2);
+    if is_add {
+        f.local_get(0); f.local_get(2); f.i64_xor();
+        f.local_get(1); f.local_get(2); f.i64_xor();
+    } else {
+        f.local_get(0); f.local_get(1); f.i64_xor();
+        f.local_get(0); f.local_get(2); f.i64_xor();
+    }
+    f.i64_and();
+    f.i64_const(0);
+    f.i64_lt_s();
+    f.if_(BlockType::Empty);
+    h_slow2(&mut f, slow_idx);
+    f.return_();
+    f.end();
+    f.local_get(2);
+    f.return_();
+    f.end();
+    h_slow2(&mut f, slow_idx);
+    f
+}
+fn helper_mul_fast(slow_idx: u32) -> FB {
+    // locals: 2=araw, 3=p
+    let mut f = FB::new(vec![(2, ValType::I64)]);
+    h_cond_both_fix(&mut f);
+    f.if_(BlockType::Empty);
+    h_raw(&mut f, 0);
+    f.i64_const(0);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    f.i64_const(0);
+    f.return_();
+    f.end();
+    h_raw(&mut f, 0);
+    f.i64_const(-1);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    // MIN / -1 traps in WASM, so promote this product before checking
+    // overflow by division.
+    f.local_get(1);
+    f.i64_const(i64::MIN);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    h_slow2(&mut f, slow_idx);
+    f.return_();
+    f.end();
+    f.i64_const(0);
+    f.local_get(1);
+    f.i64_sub();
+    f.return_();
+    f.end();
+    h_raw(&mut f, 0);
+    f.local_get(1);
+    f.i64_mul();
+    f.local_set(3);
+    f.local_get(3);
+    h_raw(&mut f, 0);
+    f.i64_div_s();
+    f.local_get(1);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    f.local_get(3);
+    f.return_();
+    f.end();
+    h_slow2(&mut f, slow_idx);
+    f.return_();
+    f.end();
+    h_slow2(&mut f, slow_idx);
+    f
+}
+fn helper_divmod_fast(kind: u32, slow_idx: u32) -> FB {
+    // locals: 2=tq, 3=tr
+    let mut f = FB::new(vec![(2, ValType::I64)]);
+    h_cond_both_fix(&mut f);
+    h_raw(&mut f, 1);
+    f.i64_const(0);
+    f.i64_ne();
+    f.i32_and();
+    if kind == 0 || kind == 2 {
+        h_raw(&mut f, 0);
+        f.i64_const(MIN_FIXNUM);
+        f.i64_eq();
+        h_raw(&mut f, 1);
+        f.i64_const(-1);
+        f.i64_eq();
+        f.i32_and();
+        f.i32_eqz();
+        f.i32_and();
+    }
+    f.if_(BlockType::Empty);
+    h_raw(&mut f, 0); h_raw(&mut f, 1); f.i64_rem_s(); f.local_set(3);
+    h_raw(&mut f, 0); h_raw(&mut f, 1); f.i64_div_s(); f.local_set(2);
+    match kind {
+        2 => { f.local_get(2); }
+        3 => { f.local_get(3); }
+        0 => {
+            f.local_get(2); f.i64_const(1); f.i64_sub();
+            f.local_get(2);
+            f.local_get(3); f.i64_const(0); f.i64_ne();
+            h_raw(&mut f, 0); f.i64_const(0); f.i64_lt_s();
+            h_raw(&mut f, 1); f.i64_const(0); f.i64_lt_s();
+            f.i32_xor(); f.i32_and(); f.select();
+        }
+        _ => {
+            f.local_get(3); h_raw(&mut f, 1); f.i64_add();
+            f.local_get(3);
+            f.local_get(3); f.i64_const(0); f.i64_ne();
+            h_raw(&mut f, 0); f.i64_const(0); f.i64_lt_s();
+            h_raw(&mut f, 1); f.i64_const(0); f.i64_lt_s();
+            f.i32_xor(); f.i32_and(); f.select();
+        }
+    }
+    f.i64_const(1);
+    f.i64_shl();
+    f.return_();
+    f.end();
+    h_slow2(&mut f, slow_idx);
+    f
+}
+
+/// Generic non-tail application. A scalar result cannot retain newly
+/// allocated arena objects. Reclaim those temporaries at the call boundary.
+fn helper_apply(apply_slow: u32, reclaim: u32) -> FB {
+    let mut f = FB::new(vec![(1, ValType::I64)]); // 2 saved bump
+    f.global_get(BUMP_G);
+    f.local_set(2);
+    f.local_get(0);
+    f.i64_const(7);
+    f.i64_and();
+    f.i64_const(3);
+    f.i64_eq();
+    f.if_(BlockType::Result(ValType::I64));
+    f.local_get(0);
+    f.i64_const(13);
+    f.i64_add();
+    f.local_get(1);
+    f.local_get(0);
+    f.i64_const(-3);
+    f.i64_add();
+    f.i32_wrap_i64();
+    f.i64_load(memarg(3));
+    f.i32_wrap_i64();
+    f.call_indirect(TY_CLOSURE, 0);
+    f.else_();
+    f.local_get(0);
+    f.local_get(1);
+    f.call(apply_slow);
+    f.end();
+    f.local_get(2);
+    f.return_call(reclaim);
+    f
+}
+
+/// Runtime objects are immutable and guest stores cannot address the arena.
+/// An immediate or pre-checkpoint result cannot retain any younger object.
+fn helper_reclaim() -> FB {
+    let mut f = FB::new([]);
+    f.local_get(0);
+    f.i64_const(1);
+    f.i64_and();
+    f.i64_const(0);
+    f.i64_eq();
+    f.local_get(0);
+    f.i64_const(7);
+    f.i64_and();
+    f.i64_const(1);
+    f.i64_eq();
+    f.i32_or();
+    f.local_get(0);
+    f.i64_const(-8);
+    f.i64_and();
+    f.local_get(1);
+    f.i64_lt_u();
+    f.i32_or();
+    f.if_(BlockType::Empty);
+    f.local_get(1);
+    f.global_set(BUMP_G);
+    f.end();
+    f.local_get(0);
+    f
+}
+
+/// Recognize the unsigned view produced by wasm2uplc. Only share an
+/// expression if reevaluating it cannot read or modify guest state.
+fn unsigned_source<'a>(cond: &'a IrExpr, yes: &IrExpr, no: &IrExpr) -> Option<&'a IrExpr> {
+    fn pure(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Var(_) | IrExpr::Fixnum(_) => true,
+            IrExpr::SaturatedBuiltin { builtin: Builtin::I32Add | Builtin::I32Sub | Builtin::I32Shl
+                | Builtin::I32Mul | Builtin::I32And | Builtin::I32Or | Builtin::I32Xor
+                | Builtin::I32ShrU | Builtin::I32Sar, args, .. } => args.iter().all(pure),
+            _ => false,
+        }
+    }
+    let IrExpr::SaturatedBuiltin { builtin: Builtin::LessThanInteger, args, .. } = cond else { return None };
+    let [x, IrExpr::Fixnum(0)] = args.as_slice() else { return None };
+    let IrExpr::SaturatedBuiltin { builtin: Builtin::AddInteger, args, .. } = yes else { return None };
+    let [y, IrExpr::Fixnum(4294967296)] = args.as_slice() else { return None };
+    (pure(x) && x == no && x == y).then_some(x)
+}
+
+fn helper_unsigned(h: Helpers) -> FB {
+    let mut f = FB::new([]);
+    f.local_get(0);
+    f.i64_const(1);
+    f.i64_and();
+    f.i64_const(0);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    f.local_get(0);
+    f.local_get(0);
+    f.i64_const(63);
+    f.i64_shr_s();
+    f.i64_const(1 << 33);
+    f.i64_and();
+    f.i64_add();
+    f.return_();
+    f.end();
+    f.local_get(0);
+    f.i64_const(0);
+    f.call(h.lt_int);
+    f.i64_const(VAL_TRUE as i64);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    f.local_get(0);
+    f.i64_const(1 << 33);
+    f.return_call(h.add_fast);
+    f.end();
+    f.local_get(0);
+    f
+}
+
+fn helper_boolean(trap: u32) -> FB {
+    let mut f = FB::new([]);
+    for (v, result) in [(VAL_TRUE, 1), (VAL_FALSE, 0)] {
+        f.local_get(0);
+        f.i64_const(v as i64);
+        f.i64_eq();
+        f.if_(BlockType::Empty);
+        f.i64_const(result);
+        f.return_();
+        f.end();
+    }
+    h_trap(&mut f, trap, E_TYPE);
+    f
+}
+
+/// A one-branch, two-argument target with no captures. Keep the target
+/// addressable for partial application and tail-dispatch exact matches.
+fn helper_pair_case(h: Helpers) -> FB {
+    // 0 = scrutinee, 1 = target, 2 = object, 3 = field count, 4 = curry object
+    let mut f = FB::new(vec![(3, ValType::I64)]);
+    f.local_get(0);
+    f.i64_const(1);
+    f.call(h.case_coerce);
+    f.i64_const(-7);
+    f.i64_add();
+    f.local_set(2);
+    h_load64(&mut f, 2, 8);
+    f.i64_const(0);
+    f.i64_ne();
+    f.if_(BlockType::Empty);
+    h_trap(&mut f, h.trap, E_TYPE);
+    f.drop();
+    f.end();
+    h_load64(&mut f, 2, 16);
+    f.local_set(3);
+    f.local_get(3);
+    f.i64_const(2);
+    f.i64_eq();
+    f.if_(BlockType::Empty);
+    f.i64_const(0);
+    f.local_get(2);
+    f.i64_const(24);
+    f.i64_add();
+    f.local_get(1);
+    f.i32_wrap_i64();
+    f.return_call_indirect(0, TY_CLOSURE);
+    f.end();
+    f.local_get(3);
+    f.i64_const(2);
+    f.i64_gt_u();
+    f.if_(BlockType::Empty);
+    f.i64_const(0);
+    f.local_get(2);
+    f.i64_const(24);
+    f.i64_add();
+    f.local_get(1);
+    f.i32_wrap_i64();
+    f.call_indirect(0, TY_CLOSURE);
+    f.local_get(2);
+    f.i64_const(40);
+    f.i64_add();
+    f.local_get(3);
+    f.i64_const(2);
+    f.i64_sub();
+    f.return_call(h.case_excess);
+    f.end();
+    // Materialize the same four metadata words as emit_make_curry_obj.
+    f.i64_const(48);
+    f.call(h.alloc);
+    f.local_set(4);
+    for (offset, val) in [(0, h.case_curry as i64), (8, 4), (24, 2), (32, 0), (40, 0)] {
+        f.local_get(4);
+        f.i32_wrap_i64();
+        f.i64_const(val);
+        f.i64_store(wasm_encoder::MemArg { offset, ..memarg(3) });
+    }
+    h_store64(&mut f, 4, 16, 1);
+    f.local_get(4);
+    f.i64_const(TAG_CLOSURE as i64);
+    f.i64_or();
+    f.local_get(2);
+    f.local_get(3);
+    f.return_call(h.case_fallback);
+    f
+}
+
+fn helper_case_excess(apply_slow_idx: u32) -> FB {
+    // (result, fields_ptr, n) -> Val: apply result to each of the n
+    // excess fields at fields_ptr. Shared loop replacing ~25 inline
+    // instructions at every inlined Case site; the common
+    // flen == arity path applies zero fields.
+    // locals: 3=i, 4=ft
+    let mut f = FB::new(vec![(2, ValType::I64)]);
+
+    f.i64_const(0);
+    f.local_set(3);
+    f.block(BlockType::Result(ValType::I64));
+    f.loop_(BlockType::Empty);
+    f.local_get(3);
+    f.local_get(2);
+    f.i64_ge_s();
+    f.if_(BlockType::Empty);
+    f.local_get(0);
+    f.br(2);
+    f.end();
+    // ft = load64(fields + 8*i)
+    f.local_get(1);
+    f.local_get(3);
+    f.i64_const(8);
+    f.i64_mul();
+    f.i64_add();
+    f.i32_wrap_i64();
+    f.i64_load(memarg(3));
+    f.local_set(4);
+    // Generic application: excess fields can consume ordinary closures.
+    f.local_get(0);
+    f.i64_const(7);
+    f.i64_and();
+    f.i64_const(3);
+    f.i64_eq();
+    f.if_(BlockType::Result(ValType::I64));
+    f.local_get(0);
+    f.i64_const(13);
+    f.i64_add();
+    f.local_get(4);
+    f.local_get(0);
+    f.i64_const(-3);
+    f.i64_add();
+    f.i32_wrap_i64();
+    f.i64_load(memarg(3));
+    f.i32_wrap_i64();
+    f.call_indirect(TY_CLOSURE, 0);
+    f.else_();
+    f.local_get(0);
+    f.local_get(4);
+    f.call(apply_slow_idx);
+    f.end();
+    f.local_set(0);
+    f.local_get(3);
+    f.i64_const(1);
+    f.i64_add();
+    f.local_set(3);
+    f.br(0);
+    f.end();
+    f.local_get(0);
+    f.end();
     f
 }
 
@@ -12849,6 +12638,11 @@ fn helper_case_curry(self_idx: u32, alloc_idx: u32) -> FB {
     f.br(0);
     f.end();
     f.end();
+    f.local_get(4);
+    f.i64_const(1);
+    f.i64_add();
+    f.local_set(10);
+    h_store64(&mut f, 6, 32, 10);
     // store(ptr + 16 + 8*(total-1), arg)
     f.local_get(6);
     f.i64_const(16);
@@ -12943,6 +12737,7 @@ fn helper_case_curry(self_idx: u32, alloc_idx: u32) -> FB {
     f.br_if(1);
     f.local_get(0);
     f.i64_const(32);
+    f.i64_add();
     f.local_get(9);
     f.i64_const(8);
     f.i64_mul();
@@ -12971,8 +12766,7 @@ fn helper_case_curry(self_idx: u32, alloc_idx: u32) -> FB {
     f.local_get(7);
     f.local_get(2);
     f.i32_wrap_i64();
-    f.call_indirect(TY_CLOSURE, 0);
-    f.local_set(12);
+    f.return_call_indirect(TY_CLOSURE, 0);
     f.end();
     f.local_get(12);
     f
