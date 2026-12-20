@@ -5,6 +5,8 @@ pub mod builtins;
 pub mod ffi;
 pub mod flat;
 pub mod flat_ast;
+#[cfg(feature = "cranelift")]
+pub(crate) mod exec_mem;
 pub mod ir;
 #[cfg(feature = "cranelift")]
 pub mod jit;

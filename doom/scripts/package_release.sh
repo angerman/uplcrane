@@ -18,6 +18,12 @@
 #   SKIP_BUILD=1                  reuse the existing release binary
 set -eu
 
+# Windows Git Bash/MSYS sometimes only ships `python`, not `python3`
+# (only used by the zip fallback below when `zip` is missing).
+if ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
+    python3() { python "$@"; }
+fi
+
 case "${1:-}" in
     -h|--help)
         sed -n '2,21p' "$0"

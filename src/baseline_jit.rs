@@ -16,8 +16,16 @@ use crate::runtime::{
     VAL_FALSE, VAL_TRUE, VAL_UNIT, Val,
 };
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use crate::jit::{pthread_jit_write_protect_np, sys_icache_invalidate};
+/// The hand-rolled x86_64 baseline emitter speaks the System V AMD64
+/// ABI (RDI/RSI/... argument registers, caller-saved RSI/RDI scratch),
+/// which does not match the Windows x64 ABI (RCX/RDX/R8/R9 + shadow
+/// space, callee-saved RSI/RDI). It is therefore gated to Unix x86_64;
+/// on Windows x86_64 the baseline entry points return this error and
+/// callers should use the Cranelift `LazyCompiledProgram` instead
+/// (`uplc-doom` already does).
+pub(crate) const BASELINE_UNSUPPORTED_MSG: &str = "baseline JIT is unsupported on Windows x86_64 \
+    (hand-rolled System V x86_64 emitter); use the Cranelift LazyCompiledProgram \
+    (compile_lazy) instead";
 
 #[derive(Debug, Clone, Copy)]
 pub struct BaselineStats {
@@ -36,60 +44,45 @@ pub(crate) struct BaselineStubs {
 
 impl BaselineStubs {
     pub(crate) fn new() -> Result<Self, JitCompileError> {
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            return Err(JitCompileError::new(BASELINE_UNSUPPORTED_MSG));
+        }
         let mut a = MacroAsm::new();
         let clo_off = a.emit_lazy_stub(true);
         while a.len() % 16 != 0 {
             a.emit_nop();
         }
         let del_off = a.emit_lazy_stub(false);
-        let code = a.finalize_in_place();
-        let page_size = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
+        let code = a.finalize_in_place().to_vec();
+        let page_size = crate::exec_mem::page_size();
         let alloc_size = ((code.len().max(4) + page_size - 1) / page_size) * page_size;
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                -1,
-                0,
-            )
-        };
+        let base_u8 = unsafe { crate::exec_mem::alloc_rwx(alloc_size) };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
+        let base_u8 = unsafe { crate::exec_mem::alloc_rw(alloc_size) };
 
-        if base == libc::MAP_FAILED {
-            return Err(JitCompileError::new("mmap failed for baseline stubs"));
+        if base_u8.is_null() {
+            return Err(JitCompileError::new(
+                "executable memory allocation failed for baseline stubs",
+            ));
         }
-        let base_u8 = base as *mut u8;
         let mem = JitMemory {
             base: base_u8,
             size: alloc_size,
         };
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         unsafe {
-            pthread_jit_write_protect_np(0);
+            crate::exec_mem::begin_jit_write();
             ptr::copy_nonoverlapping(code.as_ptr(), base_u8, code.len());
-            pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(base, code.len());
+            crate::exec_mem::end_jit_write(base_u8, code.len());
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), base_u8, code.len());
-            if libc::mprotect(base, alloc_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                return Err(JitCompileError::new("mprotect RX failed for baseline stubs"));
+            if !crate::exec_mem::protect_rx(base_u8, alloc_size) {
+                return Err(JitCompileError::new(
+                    "failed to make baseline stub pages executable",
+                ));
             }
         }
 
@@ -375,6 +368,9 @@ pub(crate) fn compile_baseline_with_pools(
     slab_pool: Arc<SlabPool>,
     stubs: Arc<BaselineStubs>,
 ) -> Result<BaselineCompiledProgram, JitCompileError> {
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        return Err(JitCompileError::new(BASELINE_UNSUPPORTED_MSG));
+    }
     let _ = discharge_jit_ast;
     let t0 = Instant::now();
     let n_nodes = ast.nodes.len();
@@ -2322,9 +2318,9 @@ mod backend {
 }
 
 // =========================================================================
-// x86_64 Native Macro-Assembler (System V AMD64 ABI)
+// x86_64 Native Macro-Assembler (System V AMD64 ABI, Unix only)
 // =========================================================================
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", unix))]
 mod backend {
     use super::*;
 
@@ -2952,6 +2948,215 @@ mod backend {
                 let rel = (target as isize) - ((fx.offset + 4) as isize);
                 self.code[fx.offset..fx.offset + 4].copy_from_slice(&(rel as i32).to_le_bytes());
             }
+            &self.code
+        }
+    }
+}
+
+// Windows x86_64 stub backend: the real emitter above is System V
+// only (see BASELINE_UNSUPPORTED_MSG). This stub satisfies the
+// MacroAsm API so the rest of the compiler type-checks; every entry
+// point that would emit code is unreachable because
+// `BaselineStubs::new` / `compile_baseline_with_pools` return the
+// unsupported error first on Windows x86_64.
+#[cfg(all(target_arch = "x86_64", windows))]
+mod backend {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct PatchPoint(usize);
+
+    pub(super) struct MacroAsm {
+        code: Vec<u8>,
+        labels: Vec<Option<usize>>,
+    }
+
+    const MSG: &str = BASELINE_UNSUPPORTED_MSG;
+
+    impl MacroAsm {
+        pub(super) fn new() -> Self {
+            Self {
+                code: Vec::new(),
+                labels: Vec::new(),
+            }
+        }
+        pub(super) fn clear(&mut self) {
+            self.code.clear();
+            self.labels.clear();
+        }
+        pub(super) fn len(&self) -> usize {
+            self.code.len()
+        }
+        pub(super) fn emit_nop(&mut self) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn new_label(&mut self) -> Label {
+            let id = self.labels.len();
+            self.labels.push(None);
+            Label(id)
+        }
+        pub(super) fn bind_label(&mut self, lbl: Label) {
+            self.labels[lbl.0] = Some(self.code.len());
+        }
+        pub(super) fn emit_prologue(&mut self) -> PatchPoint {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn patch_prologue(&mut self, _pp: PatchPoint, _frame_bytes: u32) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_ret(&mut self) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn mov(&mut self, _dst: Reg, _src: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn mov_imm(&mut self, _dst: Reg, _val: i64) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn load_slot(&mut self, _dst: Reg, _slot: u32) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn store_slot(&mut self, _slot: u32, _src: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn load_mem(&mut self, _dst: Reg, _base: Reg, _off: i32) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn store_mem(&mut self, _base: Reg, _off: i32, _src: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn load_mem_scaled8(&mut self, _dst: Reg, _base: Reg, _idx: Reg, _disp: i32) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn add_imm(&mut self, _dst: Reg, _src: Reg, _imm: i64) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn sub_imm(&mut self, _dst: Reg, _src: Reg, _imm: i64) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn and_imm(&mut self, _dst: Reg, _src: Reg, _imm: u64) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn or_reg(&mut self, _dst: Reg, _a: Reg, _b: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn adds_or_br_ovf(&mut self, _dst: Reg, _a: Reg, _b: Reg, _slow: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn subs_or_br_ovf(&mut self, _dst: Reg, _a: Reg, _b: Reg, _slow: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn mul_fixnum_or_br_ovf(&mut self, _dst: Reg, _a: Reg, _b: Reg, _slow: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn cmp_fixnum_encode_bool(
+            &mut self,
+            _dst: Reg,
+            _a: Reg,
+            _b: Reg,
+            _cc: CmpKind,
+        ) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn jmp(&mut self, _lbl: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn br_eq_imm(&mut self, _reg: Reg, _imm: i64, _lbl: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn br_ne_imm(&mut self, _reg: Reg, _imm: i64, _lbl: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn br_eq_reg(&mut self, _a: Reg, _b: Reg, _lbl: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn br_if_odd(&mut self, _reg: Reg, _lbl: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_charge_budget(&mut self, _cpu: i64, _mem: i64, _oob: Label) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_bump_alloc(&mut self, _bytes: usize) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_rt1(&mut self, _slot: usize, _ctx: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_rt2_imm(&mut self, _slot: usize, _ctx: Reg, _imm: i64) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_rt2_reg(&mut self, _slot: usize, _ctx: Reg, _r1: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_rt3_regs(&mut self, _slot: usize, _ctx: Reg, _r1: Reg, _r2: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_rt3_reg_imm(
+            &mut self,
+            _slot: usize,
+            _ctx: Reg,
+            _r1: Reg,
+            _imm2: i64,
+        ) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_builtin1_slot(&mut self, _slot: usize, _bid: i64, _s0: u32) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_builtin2_slots(
+            &mut self,
+            _slot: usize,
+            _bid: i64,
+            _s0: u32,
+            _s1: u32,
+        ) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_builtin3_slots(
+            &mut self,
+            _slot: usize,
+            _bid: i64,
+            _s0: u32,
+            _s1: u32,
+            _s2: u32,
+        ) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_builtin4_slots(
+            &mut self,
+            _slot: usize,
+            _bid: i64,
+            _s0: u32,
+            _s1: u32,
+            _s2: u32,
+            _s3: u32,
+        ) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_builtin6_slots(
+            &mut self,
+            _slot: usize,
+            _bid: i64,
+            _s: [u32; 6],
+        ) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_jit_closure(&mut self, _code_ptr: Reg, _env_ptr: Reg, _arg: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_tail_jit_closure(&mut self, _code_ptr: Reg, _env_ptr: Reg, _arg: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_call_jit_delay(&mut self, _code_ptr: Reg, _env_ptr: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_tail_jit_delay(&mut self, _code_ptr: Reg, _env_ptr: Reg) {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn emit_lazy_stub(&mut self, _is_closure: bool) -> usize {
+            unimplemented!("{MSG}")
+        }
+        pub(super) fn finalize_in_place(&mut self) -> &[u8] {
             &self.code
         }
     }

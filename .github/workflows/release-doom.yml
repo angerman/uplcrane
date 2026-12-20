@@ -21,14 +21,14 @@ jobs:
       matrix:
         include:
           - label: darwin-arm64
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
             os_label: darwin-arm64
-          # Cross-compiled from the arm64 macos-14 runner (macos-13
+          # Cross-compiled from the arm64 macos-15 runner (macos-14
           # images are retired); the verify step runs the binary only
           # when the runner arch matches, otherwise it checks linkage.
           - label: darwin-x86_64
-            runner: macos-14
+            runner: macos-15
             target: x86_64-apple-darwin
             os_label: darwin-x86_64
           - label: linux-x86_64
@@ -66,26 +66,32 @@ jobs:
       - name: Build keyboard-capable guest flat (with doom_guest_key_down/up exports)
         shell: bash
         run: |
-          # Windows runners: build the guest wasm with the MSVC clang if
-          # present, else the packaged LLVM clang; wasm-ld must be on PATH.
-          if [ -n "${CLANG:-}" ]; then :; fi
+          # clang+wasm-ld discovery (build_guest.sh also searches Nix
+          # store, Homebrew LLVM, and C:/Program Files/LLVM/bin). On
+          # windows-latest neither may be on PATH: try known LLVM
+          # dirs, then install LLVM via Chocolatey and retry once.
+          # MEM_BYTES=64MiB matches the host's 64 MiB linear memory.
+          build_guest() { CLANG=clang sh doom/scripts/build_guest.sh; }
           if command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
-            CLANG=clang sh doom/scripts/build_guest.sh
+            build_guest || true
           else
-            echo "clang/wasm-ld not found on this runner; guest flat will be built by the host-side script instead" >&2
-            # Fallback: many images ship LLVM under a versioned prefix.
-            for d in /usr/lib/llvm*/bin "/c/Program Files/LLVM/bin" /opt/homebrew/opt/llvm/bin; do
-              if [ -x "$d/clang" ] && [ -x "$d/wasm-ld" ]; then
-                CLANG="$d/clang" PATH="$d:$PATH" sh doom/scripts/build_guest.sh
+            for d in "/c/Program Files/LLVM/bin" /usr/lib/llvm*/bin /usr/lib/llvm/bin "/opt/homebrew/opt/llvm/bin"; do
+              if [ -x "$d/clang" ] || [ -x "$d/clang.exe" ]; then
+                PATH="$d:$PATH" CLANG="$d/clang" sh doom/scripts/build_guest.sh || true
                 break
               fi
             done
           fi
-          # MEM_BYTES=64MiB matches the host's 64 MiB linear memory.
+          if [ ! -f doom/build/doom_guest.wasm ] && command -v choco >/dev/null 2>&1; then
+            echo "clang/wasm-ld still missing; installing LLVM via Chocolatey..." >&2
+            choco install llvm -y --no-progress || true
+            export PATH="/c/Program Files/LLVM/bin:$PATH"
+            build_guest || true
+          fi
           if [ -f doom/build/doom_guest.wasm ]; then
             cargo run --release -p wasm2uplc -- doom/build/doom_guest.wasm -o doom/build/doom_guest.flat --mem-size 67108864
           else
-            echo "::error::doom_guest.wasm was not built; refusing to ship a stale/keyless guest" >&2
+            echo "::error::doom_guest.wasm was not built (no clang+wasm-ld found or installed); refusing to ship a stale/keyless guest" >&2
             exit 1
           fi
           ls -lh doom/build/doom_guest.flat doom/assets/freedoom1.wad

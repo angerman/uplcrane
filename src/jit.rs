@@ -145,16 +145,10 @@ impl Drop for JitMemory {
     fn drop(&mut self) {
         if !self.base.is_null() && self.size > 0 {
             unsafe {
-                libc::munmap(self.base as *mut libc::c_void, self.size);
+                crate::exec_mem::free(self.base, self.size);
             }
         }
     }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-unsafe extern "C" {
-    pub(crate) fn pthread_jit_write_protect_np(enabled: libc::c_int);
-    pub(crate) fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
 }
 
 pub(crate) struct CompiledObj {
@@ -256,46 +250,27 @@ impl JitMemory {
             func_offsets.push(total_size);
             total_size += obj.code.len().max(4);
         }
-        let page_size = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
+        let page_size = crate::exec_mem::page_size();
         let alloc_size = ((total_size + page_size - 1) / page_size) * page_size;
         let alloc_size = alloc_size.max(page_size);
 
+        // macOS/aarch64 allocates RWX MAP_JIT directly; every other
+        // platform allocates RW and flips to RX after patching (W^X).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                -1,
-                0,
-            )
-        };
-
+        let base_u8 = unsafe { crate::exec_mem::alloc_rwx(alloc_size) };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
+        let base_u8 = unsafe { crate::exec_mem::alloc_rw(alloc_size) };
 
-        if base == libc::MAP_FAILED {
-            return Err(JitCompileError::new("mmap failed for JIT memory"));
+        if base_u8.is_null() {
+            return Err(JitCompileError::new("executable memory allocation failed for JIT memory"));
         }
-        let base_u8 = base as *mut u8;
         let mem = Self {
             base: base_u8,
             size: alloc_size,
         };
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         unsafe {
-            pthread_jit_write_protect_np(0);
+            crate::exec_mem::begin_jit_write();
         }
 
         let base_addr = base_u8 as usize;
@@ -306,23 +281,24 @@ impl JitMemory {
             }
         }
 
-        for (fn_idx, obj) in objs.iter().enumerate() {
-            let fn_offset = func_offsets[fn_idx];
-            patch_obj_relocs(obj, base_addr, fn_offset, |idx| {
-                Ok(base_addr + func_offsets[idx as usize])
-            })?;
-        }
-
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let patch_res: Result<(), JitCompileError> = (|| {
+            for (fn_idx, obj) in objs.iter().enumerate() {
+                let fn_offset = func_offsets[fn_idx];
+                patch_obj_relocs(obj, base_addr, fn_offset, |idx| {
+                    Ok(base_addr + func_offsets[idx as usize])
+                })?;
+            }
+            Ok(())
+        })();
         unsafe {
-            pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(base, alloc_size);
+            crate::exec_mem::end_jit_write(base_u8, alloc_size);
         }
+        patch_res?;
 
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         unsafe {
-            if libc::mprotect(base, alloc_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                return Err(JitCompileError::new("mprotect RX failed"));
+            if !crate::exec_mem::protect_rx(base_u8, alloc_size) {
+                return Err(JitCompileError::new("failed to make JIT memory executable (RX)"));
             }
         }
 
@@ -342,7 +318,7 @@ pub(crate) struct SlabPool {
 
 impl SlabPool {
     pub(crate) fn new() -> Self {
-        let page_size = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
+        let page_size = crate::exec_mem::page_size();
         Self {
             free: Mutex::new(Vec::new()),
             page_size,
@@ -364,42 +340,22 @@ impl SlabPool {
         let alloc_size = ((min_size.max(STANDARD_SLAB_BYTES) + self.page_size - 1) / self.page_size)
             * self.page_size;
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                -1,
-                0,
-            )
-        };
+        let base = unsafe { crate::exec_mem::alloc_rwx(alloc_size) };
 
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-
-        if base == libc::MAP_FAILED {
+        if base.is_null() {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
                 self.rwx_allowed.store(false, Ordering::Relaxed);
                 return Ok(None);
             }
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            return Err(JitCompileError::new("mmap MAP_JIT failed for slab pool"));
+            return Err(JitCompileError::new(
+                "executable memory allocation failed for slab pool",
+            ));
         }
 
         Ok(Some(JitMemory {
-            base: base as *mut u8,
+            base,
             size: alloc_size,
         }))
     }
@@ -476,42 +432,22 @@ impl LazyCodePool {
         let raw_size = STANDARD_SLAB_BYTES.max(need);
         let alloc_size = ((raw_size + self.page_size - 1) / self.page_size) * self.page_size;
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                -1,
-                0,
-            )
-        };
+        let base = unsafe { crate::exec_mem::alloc_rwx(alloc_size) };
 
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-
-        if base == libc::MAP_FAILED {
+        if base.is_null() {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
                 self.rwx_allowed = false;
                 return Ok(None);
             }
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            return Err(JitCompileError::new("mmap MAP_JIT failed for lazy pool"));
+            return Err(JitCompileError::new(
+                "executable memory allocation failed for lazy pool",
+            ));
         }
         self.slabs.push(LazySlab {
             mem: JitMemory {
-                base: base as *mut u8,
+                base,
                 size: alloc_size,
             },
             cursor: 0,
@@ -541,19 +477,10 @@ impl LazyCodePool {
         let base_u8 = slab.mem.base;
         let base_addr = base_u8 as usize;
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         unsafe {
-            pthread_jit_write_protect_np(0);
-        }
-
-        unsafe {
+            crate::exec_mem::begin_jit_write();
             ptr::copy_nonoverlapping(bytes.as_ptr(), base_u8.add(fn_offset), bytes.len());
-        }
-
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        unsafe {
-            pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(base_u8.add(fn_offset) as *mut libc::c_void, code_len);
+            crate::exec_mem::end_jit_write(base_u8.add(fn_offset), code_len);
         }
 
         slab.cursor = fn_offset + need;
@@ -581,9 +508,8 @@ impl LazyCodePool {
         let base_u8 = slab.mem.base;
         let base_addr = base_u8 as usize;
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         unsafe {
-            pthread_jit_write_protect_np(0);
+            crate::exec_mem::begin_jit_write();
         }
 
         let write_res = (|| -> Result<(), JitCompileError> {
@@ -597,10 +523,8 @@ impl LazyCodePool {
             })
         })();
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         unsafe {
-            pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(base_u8.add(fn_offset) as *mut libc::c_void, code_len);
+            crate::exec_mem::end_jit_write(base_u8.add(fn_offset), code_len);
         }
 
         write_res?;
@@ -612,20 +536,12 @@ impl LazyCodePool {
     fn emit_isolated_bytes(&mut self, bytes: &[u8]) -> Result<usize, JitCompileError> {
         let code_len = bytes.len().max(4);
         let alloc_size = ((code_len + self.page_size - 1) / self.page_size) * self.page_size;
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(JitCompileError::new("mmap failed for baseline isolated page"));
+        let base_u8 = unsafe { crate::exec_mem::alloc_rw(alloc_size) };
+        if base_u8.is_null() {
+            return Err(JitCompileError::new(
+                "executable memory allocation failed for baseline isolated page",
+            ));
         }
-        let base_u8 = base as *mut u8;
         let mem = JitMemory {
             base: base_u8,
             size: alloc_size,
@@ -633,8 +549,10 @@ impl LazyCodePool {
         let base_addr = base_u8 as usize;
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), base_u8, bytes.len());
-            if libc::mprotect(base, alloc_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                return Err(JitCompileError::new("mprotect RX failed in baseline JIT"));
+            if !crate::exec_mem::protect_rx(base_u8, alloc_size) {
+                return Err(JitCompileError::new(
+                    "failed to make isolated page executable in baseline JIT",
+                ));
             }
         }
         self.slabs.push(LazySlab {
@@ -649,20 +567,12 @@ impl LazyCodePool {
     fn emit_isolated_page(&mut self, obj: &CompiledObj) -> Result<usize, JitCompileError> {
         let code_len = obj.code.len().max(4);
         let alloc_size = ((code_len + self.page_size - 1) / self.page_size) * self.page_size;
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(JitCompileError::new("mmap failed for lazy isolated page"));
+        let base_u8 = unsafe { crate::exec_mem::alloc_rw(alloc_size) };
+        if base_u8.is_null() {
+            return Err(JitCompileError::new(
+                "executable memory allocation failed for lazy isolated page",
+            ));
         }
-        let base_u8 = base as *mut u8;
         let mem = JitMemory {
             base: base_u8,
             size: alloc_size,
@@ -677,8 +587,10 @@ impl LazyCodePool {
             )))
         })?;
         unsafe {
-            if libc::mprotect(base, alloc_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                return Err(JitCompileError::new("mprotect RX failed in lazy JIT"));
+            if !crate::exec_mem::protect_rx(base_u8, alloc_size) {
+                return Err(JitCompileError::new(
+                    "failed to make isolated page executable in lazy JIT",
+                ));
             }
         }
         self.slabs.push(LazySlab {
@@ -942,7 +854,9 @@ pub struct JitEngine {
     isa_none: Arc<dyn TargetIsa>,
     isa_speed: Arc<dyn TargetIsa>,
     slab_pool: Arc<SlabPool>,
-    baseline_stubs: Arc<BaselineStubs>,
+    // None only where the baseline JIT is unsupported (Windows
+    // x86_64); the Cranelift Lazy path does not need the stubs.
+    baseline_stubs: Option<Arc<BaselineStubs>>,
     lazy_tramps: Arc<LazySharedTramps>,
 }
 
@@ -1240,7 +1154,14 @@ impl JitEngine {
         let isa_none = build_isa("none")?;
         let isa_speed = build_isa("speed")?;
         let slab_pool = Arc::new(SlabPool::new());
-        let baseline_stubs = Arc::new(BaselineStubs::new()?);
+        let baseline_stubs = match BaselineStubs::new() {
+            Ok(stubs) => Some(Arc::new(stubs)),
+            Err(e) if cfg!(all(windows, target_arch = "x86_64")) => {
+                let _ = e;
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let lazy_tramps = Arc::new(LazySharedTramps::new(&*isa_none, slab_pool.clone())?);
         Ok(Self {
             isa_none,
@@ -1286,12 +1207,10 @@ impl JitEngine {
         ast: FlatAst,
         config: JitConfig,
     ) -> Result<BaselineCompiledProgram, JitCompileError> {
-        compile_baseline_with_pools(
-            ast,
-            config,
-            self.slab_pool.clone(),
-            self.baseline_stubs.clone(),
-        )
+        let stubs = self.baseline_stubs.clone().ok_or_else(|| {
+            JitCompileError::new(crate::baseline_jit::BASELINE_UNSUPPORTED_MSG)
+        })?;
+        compile_baseline_with_pools(ast, config, self.slab_pool.clone(), stubs)
     }
 
     pub fn compile_tiered(
@@ -1569,6 +1488,12 @@ fn make_loop_sig(arity: usize) -> Signature {
 }
 
 fn make_c_sig(isa: &dyn TargetIsa, nparams: usize, has_ret: bool) -> Signature {
+    // `extern "C"` on the host target: System V on Unix, WindowsFastcall
+    // (RCX/RDX/R8/R9 + shadow space) on x86_64-pc-windows-msvc. Every
+    // Rust `extern "C"` runtime helper reached from JIT code, and every
+    // JIT entrypoint Rust calls via transmute to `extern "C" fn`, goes
+    // through this signature so the ABIs always match. The Tail-CC
+    // signatures below are JIT-internal only (both sides Cranelift).
     let mut sig = Signature::new(isa.default_call_conv());
     for _ in 0..nparams {
         sig.params.push(AbiParam::new(types::I64));

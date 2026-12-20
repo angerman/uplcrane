@@ -62,8 +62,12 @@ use crate::ast::{EvalError, PlutusData};
 
 #[cfg(target_arch = "aarch64")]
 const FFI_DEFAULT_ABI: c_int = 1; // FFI_SYSV
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(unix, target_arch = "x86_64"))]
 const FFI_DEFAULT_ABI: c_int = 2; // FFI_UNIX64
+// libffi built for Windows x64 (X86_WIN64): FFI_FIRST_ABI=0, FFI_WIN64=1,
+// FFI_GNUW64=2; MSVC-target functions use FFI_WIN64 (the default there).
+#[cfg(all(windows, target_arch = "x86_64"))]
+const FFI_DEFAULT_ABI: c_int = 1; // FFI_WIN64
 
 const FFI_OK: c_int = 0;
 const FFI_TYPE_STRUCT: u16 = 13;
@@ -131,9 +135,134 @@ unsafe impl Sync for LibFfi {}
 static LIBFFI: OnceLock<Result<LibFfi, String>> = OnceLock::new();
 static SIG_CACHE: OnceLock<Mutex<HashMap<String, Arc<PreparedSig>>>> = OnceLock::new();
 
+#[cfg(windows)]
+unsafe extern "system" {
+    fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn FormatMessageA(
+        flags: u32,
+        source: *const c_void,
+        message_id: u32,
+        language_id: u32,
+        buffer: *mut c_char,
+        size: u32,
+        arguments: *mut c_void,
+    ) -> u32;
+}
+
+/// `dlopen(name, RTLD_NOW|RTLD_GLOBAL)` / `LoadLibraryA(name)`.
+/// Null on failure.
+unsafe fn dl_open(name: *const c_char) -> *mut c_void {
+    #[cfg(unix)]
+    {
+        unsafe { libc::dlopen(name, libc::RTLD_NOW | libc::RTLD_GLOBAL) }
+    }
+    #[cfg(windows)]
+    {
+        unsafe { LoadLibraryA(name) }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = name;
+        std::ptr::null_mut()
+    }
+}
+
+/// `dlsym(handle, name)` / `GetProcAddress`. A null handle means
+/// RTLD_DEFAULT semantics: on Windows fall back to the main module
+/// (`GetModuleHandleA(NULL)`) and the C runtimes.
+unsafe fn dl_sym(handle: *mut c_void, name: *const c_char) -> *mut c_void {
+    #[cfg(unix)]
+    {
+        let h = if handle.is_null() {
+            libc::RTLD_DEFAULT
+        } else {
+            handle
+        };
+        unsafe { libc::dlsym(h, name) }
+    }
+    #[cfg(windows)]
+    {
+        if !handle.is_null() {
+            let p = unsafe { GetProcAddress(handle, name) };
+            if !p.is_null() {
+                return p;
+            }
+        }
+        // RTLD_DEFAULT: main program first, then the CRTs (already
+        // loaded, so GetModuleHandleA; LoadLibraryA as a fallback
+        // for a CRT that is not mapped yet).
+        let mut modules: [*mut c_void; 5] = [std::ptr::null_mut(); 5];
+        modules[0] = unsafe { GetModuleHandleA(std::ptr::null()) };
+        for (i, dll) in ["ucrtbase.dll", "msvcrt.dll"].iter().enumerate() {
+            if let Ok(c) = CString::new(*dll) {
+                modules[1 + i] = unsafe { GetModuleHandleA(c.as_ptr()) };
+                modules[3 + i] = unsafe { LoadLibraryA(c.as_ptr()) };
+            }
+        }
+        for m in modules {
+            if !m.is_null() {
+                let p = unsafe { GetProcAddress(m, name) };
+                if !p.is_null() {
+                    return p;
+                }
+            }
+        }
+        std::ptr::null_mut()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (handle, name);
+        std::ptr::null_mut()
+    }
+}
+
+/// `dlerror()` / `GetLastError` rendered as text.
+fn dl_error() -> String {
+    #[cfg(unix)]
+    {
+        let p = unsafe { libc::dlerror() };
+        if p.is_null() {
+            "unknown dlopen error".to_string()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+    #[cfg(windows)]
+    {
+        const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
+        const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
+        let code = unsafe { GetLastError() };
+        let mut buf = [0u8; 512];
+        let n = unsafe {
+            FormatMessageA(
+                FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                std::ptr::null(),
+                code,
+                0,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if n > 0 {
+            let s = String::from_utf8_lossy(&buf[..n as usize]);
+            s.trim().to_string()
+        } else {
+            format!("GetLastError={code}")
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        "unknown dlopen error".to_string()
+    }
+}
+
 unsafe fn load_dl_sym<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
     let c = CString::new(name).map_err(|e| e.to_string())?;
-    let sym = unsafe { libc::dlsym(handle, c.as_ptr()) };
+    let sym = unsafe { dl_sym(handle, c.as_ptr()) };
     if sym.is_null() {
         return Err(format!("missing symbol '{name}' in libffi"));
     }
@@ -142,6 +271,7 @@ unsafe fn load_dl_sym<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, Str
 
 fn libffi() -> Result<&'static LibFfi, EvalError> {
     let res = LIBFFI.get_or_init(|| {
+        #[cfg(unix)]
         const CANDIDATES: &[&str] = &[
             "/usr/lib/libffi.dylib",
             "libffi.dylib",
@@ -151,10 +281,14 @@ fn libffi() -> Result<&'static LibFfi, EvalError> {
             "libffi.so.7",
             "libffi.so",
         ];
+        #[cfg(windows)]
+        const CANDIDATES: &[&str] = &["libffi-8.dll", "libffi.dll", "ffi.dll"];
+        #[cfg(not(any(unix, windows)))]
+        const CANDIDATES: &[&str] = &[];
         let mut handle = std::ptr::null_mut();
         for &cand in CANDIDATES {
             if let Ok(c) = CString::new(cand) {
-                let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+                let h = unsafe { dl_open(c.as_ptr()) };
                 if !h.is_null() {
                     handle = h;
                     break;
@@ -162,7 +296,7 @@ fn libffi() -> Result<&'static LibFfi, EvalError> {
             }
         }
         if handle.is_null() {
-            return Err("could not load system libffi via dlopen".into());
+            return Err("could not load system libffi (dlopen/LoadLibraryA failed)".into());
         }
         unsafe {
             Ok(LibFfi {
@@ -717,6 +851,7 @@ pub fn ffi_open(name: &str) -> Result<i64, EvalError> {
         return Ok(0);
     }
     let mut candidates = vec![name.to_string()];
+    #[cfg(unix)]
     if !name.contains('/') && !name.contains('.') {
         candidates.push(format!("lib{name}.dylib"));
         candidates.push(format!("/opt/homebrew/lib/lib{name}.dylib"));
@@ -726,22 +861,23 @@ pub fn ffi_open(name: &str) -> Result<i64, EvalError> {
         candidates.push(format!("/opt/homebrew/lib/{name}"));
         candidates.push(format!("/usr/local/lib/{name}"));
     }
+    #[cfg(windows)]
+    if !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('.')
+    {
+        candidates.push(format!("lib{name}.dll"));
+        candidates.push(format!("{name}.dll"));
+    }
     for cand in &candidates {
         if let Ok(c) = CString::new(cand.as_str()) {
-            let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+            let h = unsafe { dl_open(c.as_ptr()) };
             if !h.is_null() {
                 return Ok((h as usize) as i64);
             }
         }
     }
-    let err = unsafe {
-        let p = libc::dlerror();
-        if p.is_null() {
-            "unknown dlopen error".to_string()
-        } else {
-            CStr::from_ptr(p).to_string_lossy().into_owned()
-        }
-    };
+    let err = dl_error();
     Err(EvalError::BuiltinError(format!(
         "ffiOpen('{name}') failed: {err}"
     )))
@@ -749,12 +885,13 @@ pub fn ffi_open(name: &str) -> Result<i64, EvalError> {
 
 pub fn ffi_sym(handle: i64, sym: &str) -> Result<i64, EvalError> {
     let c = CString::new(sym).map_err(|_| EvalError::BuiltinError("ffiSym: NUL in symbol".into()))?;
+    // Handle 0 = RTLD_DEFAULT (dl_sym maps null accordingly per OS).
     let h = if handle == 0 {
-        libc::RTLD_DEFAULT
+        std::ptr::null_mut()
     } else {
         (handle as usize) as *mut c_void
     };
-    let ptr = unsafe { libc::dlsym(h, c.as_ptr()) };
+    let ptr = unsafe { dl_sym(h, c.as_ptr()) };
     if ptr.is_null() {
         return Err(EvalError::BuiltinError(format!(
             "ffiSym('{sym}') failed: symbol not found"

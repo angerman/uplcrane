@@ -4,6 +4,10 @@
 #   doom/assets/freedoom1.wad   (BSD-3-Clause, gitignored, ~17 MiB)
 # Idempotent: skips downloads already present unless FORCE=1.
 set -eu
+# Windows Git Bash/MSYS sometimes only ships `python`, not `python3`.
+if ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
+    python3() { python "$@"; }
+fi
 cd "$(dirname "$0")/.."
 mkdir -p third_party assets
 

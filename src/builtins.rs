@@ -16,6 +16,8 @@ use sha3::{Keccak256, Sha3_256};
 use std::collections::BTreeMap;
 
 use crate::ast::{EvalError, PlutusData, PlutusValue};
+#[cfg(not(feature = "bls"))]
+use crate::ast::{BlsG1, BlsG2, BlsMlResult};
 
 const CIP121_MAX_OUTPUT_LEN: usize = 8192;
 const VALUE_DATA_MAX_SIZE: usize = 40_000;

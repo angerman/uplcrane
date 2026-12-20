@@ -122,9 +122,60 @@ mod sdl2_impl {
         sdl_get_error: unsafe extern "C" fn() -> *const c_char,
     }
 
+    #[cfg(windows)]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    unsafe fn lib_open(path: *const c_char) -> *mut c_void {
+        #[cfg(unix)]
+        {
+            unsafe { libc::dlopen(path, libc::RTLD_LAZY | libc::RTLD_LOCAL) }
+        }
+        #[cfg(windows)]
+        {
+            unsafe { LoadLibraryA(path) }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            ptr::null_mut()
+        }
+    }
+
+    unsafe fn lib_close(handle: *mut c_void) {
+        #[cfg(unix)]
+        unsafe {
+            libc::dlclose(handle);
+        }
+        #[cfg(windows)]
+        unsafe {
+            FreeLibrary(handle);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = handle;
+        }
+    }
+
     unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
         let c = CString::new(name).map_err(|e| e.to_string())?;
-        let sym = unsafe { libc::dlsym(handle, c.as_ptr()) };
+        let sym = unsafe {
+            #[cfg(unix)]
+            {
+                libc::dlsym(handle, c.as_ptr())
+            }
+            #[cfg(windows)]
+            {
+                GetProcAddress(handle, c.as_ptr())
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                ptr::null_mut()
+            }
+        };
         if sym.is_null() {
             return Err(format!("missing SDL2 symbol '{name}'"));
         }
@@ -133,6 +184,7 @@ mod sdl2_impl {
 
     impl Window {
         pub fn new(title: &str) -> Result<Self, String> {
+            #[cfg(unix)]
             let candidates = [
                 "/opt/homebrew/lib/libSDL2.dylib",
                 "/usr/local/lib/libSDL2.dylib",
@@ -141,10 +193,14 @@ mod sdl2_impl {
                 "libSDL2-2.0.so.0",
                 "libSDL2.so",
             ];
+            #[cfg(windows)]
+            let candidates = ["SDL2.dll", "libSDL2-2.0.0.dll", "libSDL2.dll"];
+            #[cfg(not(any(unix, windows)))]
+            let candidates: [&str; 0] = [];
             let mut handle = ptr::null_mut();
             for cand in &candidates {
                 let cpath = CString::new(*cand).unwrap();
-                let h = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+                let h = unsafe { lib_open(cpath.as_ptr()) };
                 if !h.is_null() {
                     handle = h;
                     break;
@@ -272,7 +328,7 @@ mod sdl2_impl {
                 }
                 (self.sdl_quit)();
                 if !self.handle.is_null() {
-                    libc::dlclose(self.handle);
+                    lib_close(self.handle);
                 }
             }
         }
