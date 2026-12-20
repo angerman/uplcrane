@@ -1,5 +1,6 @@
 //! `doom-host` — runs the `wasm2uplc`-lowered PureDOOM guest
-//! (`Constr 0 [init_fn, tick_fn, fb_info_fn]`) on uplcrane's
+//! (`Constr 0 [init_fn, tick_fn, fb_info_fn, key_down?, key_up?,
+//! sound_ptr?]`) on uplcrane's
 //! `LazyCompiledProgram` with a 64 MiB linear memory.
 //!
 //! The WAD is copied into linear memory at [`WAD_PTR`] before
@@ -36,6 +37,7 @@ pub struct Host {
     ctx: RuntimeCtx,
     tick_fn: Val,
     fb_info_fn: Val,
+    sound_ptr_fn: Option<Val>,
     watermark: ArenaWatermark,
     pub startup_ms: f64,
     pub init_ms: f64,
@@ -127,10 +129,17 @@ impl Host {
                 .map_err(|e| format!("root Constr 0: {e:?}"))?;
             (t, f.to_vec())
         };
-        if tag != 0 || fields.len() != 3 {
-            return Err(format!("root: expected Constr 0 [init,tick,fb_info], got tag {tag} / {} fields", fields.len()));
+        // Entry shape: [init, tick, fb_info] plus the optional
+        // [key_down, key_up, sound_ptr] slots (0 = absent). Accept
+        // every prefix length in 3..=6 so legacy flats keep loading.
+        if tag != 0 || !(3..=6).contains(&fields.len()) {
+            return Err(format!("root: expected Constr 0 [init,tick,fb_info,...], got tag {tag} / {} fields", fields.len()));
         }
         let (init_fn, tick_fn, fb_info_fn) = (fields[0], fields[1], fields[2]);
+        let sound_ptr_fn = match fields.get(5) {
+            Some(&v) if v != 0 => Some(v),
+            _ => None,
+        };
         // Lazy Tier-2 startup: decode + IR lower + lazy compile +
         // entry evaluation (pack construction), before guest init.
         let startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -158,6 +167,7 @@ impl Host {
             ctx,
             tick_fn,
             fb_info_fn,
+            sound_ptr_fn,
             watermark,
             startup_ms,
             init_ms,
@@ -206,6 +216,20 @@ impl Host {
             decode_fixnum(fields[0]) as usize,
             decode_fixnum(fields[1]),
         ))
+    }
+
+    /// Guest linear-memory offset of the 2048-byte s16 stereo
+    /// 11025 Hz mix buffer, or 0 when the entry has no sound field.
+    pub fn sound_ptr(&mut self) -> Result<usize, String> {
+        let Some(f) = self.sound_ptr_fn else {
+            return Ok(0);
+        };
+        let out = self
+            .lazy
+            .call_closure_in_ctx(f, VAL_UNIT, &mut self.ctx)
+            .map_err(|e| format!("sound_ptr_fn: {e:?}"))?;
+        self.ctx.reset_to_watermark(self.watermark);
+        Ok(decode_fixnum(out) as usize)
     }
 
     /// `(fb_ptr, gametic, sha256_hex, blake2b256_hex)` for the framebuffer.

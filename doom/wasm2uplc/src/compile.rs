@@ -390,7 +390,9 @@ impl<'m> Compiler<'m> {
             }
             Instr::Loop { ty, body } => {
                 let (np, nr) = self.block_sig(ty)?;
-                debug_assert_eq!(np, nr, "loop params must equal results");
+                // Carried values are the loop *params* (branch arity);
+                // fallthrough *results* are independent (e.g. a
+                // 0-param loop yielding one value on exit).
                 let carried = np;
                 let packed = carried > 16;
                 let arity = if packed { 1 } else { carried.max(1) };
@@ -1634,7 +1636,10 @@ fn resolve_debruijn<'a>(t: &'a mut Term, scope: &mut Vec<&'a str>) -> Result<()>
 }
 
 /// Lower a parsed module to a top-level
-/// `Constr 0 [init_fn, tick_fn, fb_info_fn]` program.
+/// `Constr 0 [init_fn, tick_fn, fb_info_fn, key_down?, key_up?, sound_ptr?]`
+/// program (the optional fields are present only when the module
+/// exports `doom_guest_key_down` / `doom_guest_key_up` /
+/// `doom_guest_sound_ptr`; absent slots in an extended entry are 0).
 ///
 /// Runs on a dedicated 64 MiB-stack thread: `seq` recurses over every
 /// instruction in a sequence (PureDOOM's largest function has ~6.4k) and
@@ -1838,10 +1843,41 @@ fn lower_module_inner(m: &Module, cfg: &LowerConfig) -> Result<Program> {
         )
     };
 
-    let top = Term::Constr {
-        tag: 0,
-        fields: vec![init_fn, tick_fn, fb_info_fn],
+    // Optional exports, in the fixed slots the WASM backend reads
+    // after `[init, tick, fb_info]`: 3=key_down, 4=key_up, 5=sound_ptr.
+    // A slot holds `int(0)` when the module does not export it (the
+    // backend treats 0 as absent). Emitted only when at least one
+    // optional export exists, so modules without them keep the
+    // legacy 3-field entry shape.
+    let key_down_fn = {
+        let k = c.names.fresh();
+        match exported_call(&mut c, &pack_var, "doom_guest_key_down", vec![var(&k)])? {
+            Some(call) => Some(lam(&k, seq(&mut c.names, vec![call], unit()))),
+            None => None,
+        }
     };
+    let key_up_fn = {
+        let k = c.names.fresh();
+        match exported_call(&mut c, &pack_var, "doom_guest_key_up", vec![var(&k)])? {
+            Some(call) => Some(lam(&k, seq(&mut c.names, vec![call], unit()))),
+            None => None,
+        }
+    };
+    let sound_ptr_fn = {
+        let u = c.names.fresh();
+        match exported_call(&mut c, &pack_var, "doom_guest_sound_ptr", vec![])? {
+            Some(call) => Some(lam(&u, call)),
+            None => None,
+        }
+    };
+    let mut fields = vec![init_fn, tick_fn, fb_info_fn];
+    if key_down_fn.is_some() || key_up_fn.is_some() || sound_ptr_fn.is_some() {
+        fields.push(key_down_fn.unwrap_or_else(|| int(0)));
+        fields.push(key_up_fn.unwrap_or_else(|| int(0)));
+        fields.push(sound_ptr_fn.unwrap_or_else(|| int(0)));
+    }
+
+    let top = Term::Constr { tag: 0, fields };
     let mut term = app(lam(&pack_var, top), pack_val);
     resolve_debruijn(&mut term, &mut Vec::new())?;
     Ok(Program {

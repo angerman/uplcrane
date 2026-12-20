@@ -10,7 +10,9 @@
  * the freedoom1.wad size vs 32 MiB linear-memory arithmetic).
  *
  * Exports (wasm): doom_guest_init(wad_ptr, wad_len), doom_guest_tick(tic),
- * doom_guest_fb_ptr() -> 320x200 RGBA fb, doom_guest_gametic().
+ * doom_guest_fb_ptr() -> 320x200 RGBA fb, doom_guest_gametic(),
+ * doom_guest_sound_ptr() -> 2048-byte s16 stereo 11025 Hz mix buffer,
+ * doom_guest_key_down(key), doom_guest_key_up(key).
  */
 /* Compiler-provided types only: no libc headers exist in the wasm32
  * -nostdlib build (and nix clang's resource headers are not on its
@@ -269,3 +271,17 @@ void *doom_guest_fb_ptr(void) {
 }
 
 int doom_guest_gametic(void) { return gametic; }
+
+/* PureDOOM mixes 512 stereo s16 frames @ 11025 Hz (2048 bytes) per call
+ * into its static mixbuffer and returns a pointer to it. Sound is
+ * initialised by doom_init (I_InitSound via I_Init, S_Init with the
+ * default snd_SfxVolume=15, no nosfxparm in g_argv), and I_UpdateSound
+ * is only called from here (the in-loop call is #if 0'd out), so the
+ * mix is driven solely by host sound_ptr() polls. Mixing touches only
+ * the sound channels/mixbuffer, never gametic or the framebuffer. */
+void *doom_guest_sound_ptr(void) {
+    return (void *)doom_get_sound_buffer();
+}
+
+void doom_guest_key_down(int key) { doom_key_down((doom_key_t)key); }
+void doom_guest_key_up(int key) { doom_key_up((doom_key_t)key); }
