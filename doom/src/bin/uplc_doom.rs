@@ -301,8 +301,12 @@ fn run_window(args: &Args, flat: &PathBuf, wad: &PathBuf) -> Result<(), String> 
         if window.update_with_buffer(&pixels, w, h).is_err() {
             break;
         }
-        // Ctrl+Q quits (Esc stays Doom's menu key).
-        if window.is_key_down(Key::LeftCtrl) && window.is_key_pressed(Key::Q, KeyRepeat::No) {
+        // Ctrl+Q quits (Esc stays Doom's menu key). Level-triggered
+        // on purpose: the edge-triggered is_key_pressed(Q) raced
+        // against the uncapped loop and could miss the chord.
+        if (window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl))
+            && window.is_key_down(Key::Q)
+        {
             break;
         }
         for k in window.get_keys_pressed(KeyRepeat::No) {
