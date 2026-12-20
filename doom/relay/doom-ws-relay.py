@@ -50,6 +50,11 @@ HTTP_BURST = 30.0
 MAX_TRACKED_IPS = 4096
 WAITING_IDLE_SEC = 120.0
 ACTIVE_IDLE_SEC = 180.0
+SESSION_FUND_LOVELACE = 1_000_000
+MIN_POOL_UTXO_LOVELACE = 3_000_000
+SESSION_FUND_COOLDOWN_SEC = 30.0
+MAX_SIGNED_TX_HEX_CHARS = 16384
+MAX_PENDING_TXS = 2048
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -164,6 +169,95 @@ def _bech32_decode(addr: str) -> bytes:
     return bytes(out)
 
 
+def _is_hex(s: str) -> bool:
+    return bool(s) and (len(s) % 2 == 0) and all(c in "0123456789abcdefABCDEF" for c in s)
+
+
+def _cbor_skip(data: bytes, i: int) -> int:
+    if i >= len(data):
+        raise ValueError("truncated")
+    maj = data[i] >> 5
+    add = data[i] & 0x1F
+    i += 1
+    if add < 24:
+        val = add
+    elif add == 24:
+        if i >= len(data):
+            raise ValueError("truncated")
+        val = data[i]
+        i += 1
+    elif add == 25:
+        if i + 2 > len(data):
+            raise ValueError("truncated")
+        val = int.from_bytes(data[i:i + 2], "big")
+        i += 2
+    elif add == 26:
+        if i + 4 > len(data):
+            raise ValueError("truncated")
+        val = int.from_bytes(data[i:i + 4], "big")
+        i += 4
+    elif add == 27:
+        if i + 8 > len(data):
+            raise ValueError("truncated")
+        val = int.from_bytes(data[i:i + 8], "big")
+        i += 8
+    elif add == 31:
+        if maj in (2, 3, 4):
+            while i < len(data) and data[i] != 0xFF:
+                i = _cbor_skip(data, i)
+            if i >= len(data):
+                raise ValueError("unterminated indef")
+            return i + 1
+        if maj == 5:
+            while i < len(data) and data[i] != 0xFF:
+                i = _cbor_skip(data, i)
+                i = _cbor_skip(data, i)
+            if i >= len(data):
+                raise ValueError("unterminated indef map")
+            return i + 1
+        raise ValueError("invalid indef major")
+    else:
+        raise ValueError("invalid additional info")
+
+    if maj in (0, 1, 7):
+        return i
+    if maj in (2, 3):
+        end = i + val
+        if end > len(data):
+            raise ValueError("truncated bytes/text")
+        return end
+    if maj == 4:
+        for _ in range(val):
+            i = _cbor_skip(data, i)
+        return i
+    if maj == 5:
+        for _ in range(val):
+            i = _cbor_skip(data, i)
+            i = _cbor_skip(data, i)
+        return i
+    if maj == 6:
+        return _cbor_skip(data, i)
+    raise ValueError("invalid major")
+
+
+def extract_conway_tx_hash(tx_bytes: bytes) -> str:
+    """Validate 4-element Conway tx CBOR envelope and return blake2b-256(raw_body)."""
+    if len(tx_bytes) < 5 or tx_bytes[0] != 0x84:
+        raise ValueError("expected 4-element Conway tx array")
+    body_end = _cbor_skip(tx_bytes, 1)
+    body_raw = tx_bytes[1:body_end]
+    # Ensure remaining 3 envelope items are syntactically valid and no trailing bytes exist.
+    idx = body_end
+    for _ in range(3):
+        idx = _cbor_skip(tx_bytes, idx)
+    if idx != len(tx_bytes):
+        raise ValueError("trailing bytes after tx envelope")
+    body_obj = cbor2.loads(body_raw)
+    if not isinstance(body_obj, dict) or 0 not in body_obj or 1 not in body_obj:
+        raise ValueError("invalid tx body map")
+    return hashlib.blake2b(body_raw, digest_size=32).hexdigest()
+
+
 def _cbor_metadata_value(v):
     if isinstance(v, str):
         b = v.encode("utf-8")
@@ -224,7 +318,31 @@ class PartyWallet:
         tx_hash = hashlib.blake2b(body_raw, digest_size=32).digest()
         sig = self.sk.sign(tx_hash)
         ws = {0: CBORTag(258, [[self.vk, sig]])}
-        tx_raw = b"\x84" + body_raw + cbor2.dumps(ws) + b"\xf5" + aux_bytes
+        raw = b"\x84" + body_raw + cbor2.dumps(ws) + b"\xf5" + aux_bytes
+        return tx_hash.hex(), raw.hex()
+
+    def build_session_fund_tx(
+        self,
+        tx_in_hash_hex: str,
+        tx_in_ix: int,
+        lovelace: int,
+        dest_addr_bytes: bytes,
+        fund_lovelace: int = SESSION_FUND_LOVELACE,
+    ) -> Tuple[str, str]:
+        """Build & sign a zero-fee Conway L2 split tx: out[0]=session addr, out[1]=party change."""
+        assert self.loaded and self.sk is not None and self.vk is not None
+        assert lovelace >= MIN_POOL_UTXO_LOVELACE and len(dest_addr_bytes) == 29
+        change = lovelace - fund_lovelace
+        body = {
+            0: CBORTag(258, [[bytes.fromhex(tx_in_hash_hex), int(tx_in_ix)]]),
+            1: [[dest_addr_bytes, int(fund_lovelace)], [self.addr_bytes, int(change)]],
+            2: 0,  # zero L2 fee
+        }
+        body_raw = cbor2.dumps(body)
+        tx_hash = hashlib.blake2b(body_raw, digest_size=32).digest()
+        sig = self.sk.sign(tx_hash)
+        ws = {0: CBORTag(258, [[self.vk, sig]])}
+        tx_raw = b"\x84" + body_raw + cbor2.dumps(ws) + b"\xf5\xf6"
         return tx_hash.hex(), tx_raw.hex()
 
 
@@ -246,7 +364,8 @@ class HydraPartyConn:
         self.head_id: Optional[str] = None
         self.utxos: Dict[str, int] = {}  # "txhash#ix" -> lovelace (owned by self.wallet.addr)
         self.pending_utxo: Optional[Tuple[str, int, int]] = None  # optimistic chain head
-        self.pending_txs: Dict[str, float] = {}  # tx_hash -> monotonic submit time
+        self.pending_txs: "collections.OrderedDict[str, float]" = collections.OrderedDict()
+        self.tx_waiters: Dict[str, "asyncio.Future[bool]"] = {}
         self._lock = asyncio.Lock()
 
     async def run_forever(self):
@@ -383,6 +502,9 @@ class HydraPartyConn:
                 tid = tx.get("txId") if isinstance(tx, dict) else (tx if isinstance(tx, str) else None)
                 if tid:
                     tx_ids.append(tid)
+                    fut = self.tx_waiters.pop(tid, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(True)
             self.on_event(self.head_idx, self.side, "SnapshotConfirmed", {
                 "snapshot": snap.get("number", 0),
                 "tx_ids": tx_ids,
@@ -392,6 +514,9 @@ class HydraPartyConn:
             tid = tx.get("txId") if isinstance(tx, dict) else None
             if tid:
                 self.pending_txs.pop(tid, None)
+                fut = self.tx_waiters.pop(tid, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(False)
             # Reset optimistic chain head so next submit re-syncs from confirmed snapshot.
             self.pending_utxo = None
         elif tag == "HeadIsAborted":
@@ -400,20 +525,96 @@ class HydraPartyConn:
             self.pending_utxo = None
             self.pending_txs.clear()
 
+    def _track_pending_tx(self, tx_hash: str):
+        self.pending_txs[tx_hash] = time.monotonic()
+        self.pending_txs.move_to_end(tx_hash)
+        while len(self.pending_txs) > MAX_PENDING_TXS:
+            self.pending_txs.popitem(last=False)
+
+    def _pick_party_utxo(self) -> Optional[Tuple[str, int, int]]:
+        if self.pending_utxo is not None:
+            return self.pending_utxo
+        if not self.utxos:
+            return None
+        # Pick the largest pure-lovelace UTxO so session funding never fragments into dust.
+        ref, ada = max(self.utxos.items(), key=lambda kv: kv[1])
+        tx_h, ix_s = ref.split("#", 1)
+        return tx_h, int(ix_s), ada
+
+    async def fund_session(self, dest_addr_bytes: bytes) -> Tuple[Optional[dict], Optional[str]]:
+        if not self.connected or self.head_status != "Open" or not self.wallet.loaded or self.writer is None:
+            return None, "head not open"
+        async with self._lock:
+            if self.pending_utxo is None and not self.utxos:
+                await self._refresh_utxos()
+            chosen = self._pick_party_utxo()
+            if chosen is None or chosen[2] < MIN_POOL_UTXO_LOVELACE:
+                return None, "insufficient party pool utxo"
+            tx_h, tx_ix, ada = chosen
+            new_hash, cbor_hex = self.wallet.build_session_fund_tx(
+                tx_h, tx_ix, ada, dest_addr_bytes, SESSION_FUND_LOVELACE
+            )
+            fut: "asyncio.Future[bool]" = asyncio.get_running_loop().create_future()
+            self.tx_waiters[new_hash] = fut
+            payload = json.dumps({
+                "tag": "NewTx",
+                "transaction": {
+                    "type": "Tx ConwayEra",
+                    "description": "",
+                    "cborHex": cbor_hex,
+                },
+            }).encode("utf-8")
+            try:
+                self.writer.write(_ws_frame(1, payload, mask=True))
+                await self.writer.drain()
+            except Exception:
+                self.tx_waiters.pop(new_hash, None)
+                return None, "submit failed"
+            self.pending_utxo = (new_hash, 1, ada - SESSION_FUND_LOVELACE)
+            self._track_pending_tx(new_hash)
+        try:
+            ok = await asyncio.wait_for(fut, timeout=2.0)
+            if not ok:
+                return None, "session funding rejected"
+        except asyncio.TimeoutError:
+            self.tx_waiters.pop(new_hash, None)
+        return {
+            "type": "session_funded",
+            "utxo_hash": new_hash,
+            "utxo_ix": 0,
+            "lovelace": SESSION_FUND_LOVELACE,
+            "addr_hex": dest_addr_bytes.hex(),
+            "return_addr_hex": self.wallet.addr_bytes.hex(),
+        }, None
+
+    async def forward_signed_tx(self, tx_hash: str, cbor_hex: str) -> bool:
+        if not self.connected or self.head_status != "Open" or self.writer is None:
+            return False
+        payload = json.dumps({
+            "tag": "NewTx",
+            "transaction": {
+                "type": "Tx ConwayEra",
+                "cborHex": cbor_hex,
+            },
+        }).encode("utf-8")
+        try:
+            self.writer.write(_ws_frame(1, payload, mask=True))
+            await self.writer.drain()
+        except Exception:
+            return False
+        self._track_pending_tx(tx_hash)
+        return True
+
     async def submit_l2_checkpoint(self, meta: dict) -> Optional[str]:
         if not self.connected or self.head_status != "Open" or not self.wallet.loaded or self.writer is None:
             return None
         async with self._lock:
             if self.pending_utxo is None and not self.utxos:
                 await self._refresh_utxos()
-            if self.pending_utxo is not None:
-                tx_h, tx_ix, ada = self.pending_utxo
-            elif self.utxos:
-                ref, ada = next(iter(self.utxos.items()))
-                tx_h, ix_s = ref.split("#", 1)
-                tx_ix = int(ix_s)
-            else:
+            chosen = self._pick_party_utxo()
+            if chosen is None:
                 return None
+            tx_h, tx_ix, ada = chosen
             new_hash, cbor_hex = self.wallet.build_zero_fee_tx(tx_h, tx_ix, ada, meta)
             payload = json.dumps({
                 "tag": "NewTx",
@@ -429,7 +630,7 @@ class HydraPartyConn:
             except Exception:
                 return None
             self.pending_utxo = (new_hash, 0, ada)
-            self.pending_txs[new_hash] = time.monotonic()
+            self._track_pending_tx(new_hash)
             return new_hash
 
 
@@ -540,6 +741,7 @@ class RelayServer:
         self.waiting_room_id: Optional[str] = None
         self.ip_conns: Dict[str, int] = {}
         self.http_limiter = RateLimiter(MAX_HTTP_PER_SEC, HTTP_BURST)
+        self.session_fund_limiter = RateLimiter(1.0 / SESSION_FUND_COOLDOWN_SEC, 1.0)
         # Telemetry (sanitized; zero internal URLs/identities).
         self.total_confirmed_txs = 0
         self.peak_tps = 0.0
@@ -876,6 +1078,64 @@ class RelayServer:
                 if mode in ("checkpoint", "per_frame"):
                     conn.tx_mode = mode
                     await conn.send_json({"type": "config_ack", "tx_mode": conn.tx_mode})
+                continue
+            if mtype == "register_session":
+                pubkey_hex = msg.get("pubkey_hex")
+                if not isinstance(pubkey_hex, str) or len(pubkey_hex) != 64 or not _is_hex(pubkey_hex):
+                    await conn.send_json({"type": "error", "message": "invalid pubkey_hex"})
+                    continue
+                if not self.session_fund_limiter.allow(conn.ip):
+                    await conn.send_json({"type": "error", "message": "session funding rate limited"})
+                    continue
+                pkh = hashlib.blake2b(bytes.fromhex(pubkey_hex), digest_size=28).digest()
+                dest_addr_bytes = b"\x60" + pkh  # Preview/testnet enterprise key address
+                funded, err = await room.head.party(conn.player).fund_session(dest_addr_bytes)
+                if err is not None:
+                    await conn.send_json({"type": "error", "message": err})
+                else:
+                    await conn.send_json(funded)
+                continue
+            if mtype == "signed_tx":
+                gametic = msg.get("gametic")
+                mem_hash = str(msg.get("mem_hash") or "")[:64]
+                cmd = msg.get("cmd")
+                cbor_hex = msg.get("cbor_hex")
+                if not isinstance(gametic, int) or gametic < 0 or gametic > 10_000_000:
+                    await conn.send_json({"type": "error", "message": "invalid gametic"})
+                    continue
+                if (
+                    not isinstance(cbor_hex, str)
+                    or len(cbor_hex) == 0
+                    or len(cbor_hex) > MAX_SIGNED_TX_HEX_CHARS
+                    or not _is_hex(cbor_hex)
+                ):
+                    await conn.send_json({"type": "error", "message": "invalid cbor_hex"})
+                    continue
+                try:
+                    tx_hash = extract_conway_tx_hash(bytes.fromhex(cbor_hex))
+                except Exception:
+                    await conn.send_json({"type": "error", "message": "malformed transaction cbor"})
+                    continue
+                other = room.players[1 - conn.player]
+                if other is not None:
+                    try:
+                        await other.send_json({
+                            "type": "peer_input",
+                            "player": conn.player,
+                            "gametic": gametic,
+                            "cmd": cmd,
+                            "mem_hash": mem_hash,
+                        })
+                    except Exception:
+                        pass
+                if await room.head.party(conn.player).forward_signed_tx(tx_hash, cbor_hex.lower()):
+                    await conn.send_json({
+                        "type": "l2_submitted",
+                        "gametic": gametic,
+                        "tx_id": tx_hash,
+                    })
+                else:
+                    await conn.send_json({"type": "error", "message": "head unavailable"})
                 continue
             if mtype in ("tic", "checkpoint"):
                 gametic = msg.get("gametic")
