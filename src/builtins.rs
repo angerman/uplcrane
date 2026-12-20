@@ -384,6 +384,7 @@ pub fn serialise_data(data: &PlutusData) -> Vec<u8> {
 // BLS12-381 Builtins
 // =========================================================================
 
+#[cfg(feature = "bls")]
 fn check_msm_scalar_bounds(s: &BigInt) -> Result<(), EvalError> {
     // [-2^4095, 2^4095 - 1]: bit_count <= 4095 for positive, and <= 4096 only for exact -2^4095.
     if s.sign() == Sign::Minus {
@@ -403,6 +404,7 @@ fn check_msm_scalar_bounds(s: &BigInt) -> Result<(), EvalError> {
 
 /// Scalar subgroup order r of BLS12-381 (255-bit prime):
 /// 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001
+#[cfg(feature = "bls")]
 fn bls_scalar_mod_r_le(s: &BigInt) -> ([u8; 32], bool) {
     // BLS12-381 r in big-endian
     const R_BE: [u8; 32] = [

@@ -1,10 +1,9 @@
 //! Tests for the UPLC -> WebAssembly backend (`wasm-backend` feature).
 //!
 //! These compile small programs to `.wasm` and assert the emitted
-//! module shape (magic/version, required exports). Execution parity
-//! of the generated module (e.g. the DOOM guest DEMO1 hash) is
-//! covered by the Node bench in `doom/web/bench_node.mjs`, which
-//! needs a JS engine this crate does not depend on.
+//! module shape (magic/version, required exports), and run focused semantic
+//! regressions with Node. Full DOOM guest DEMO1 parity is covered by
+//! `doom/web/bench_node.mjs`. Node must support WebAssembly tail calls.
 
 #![cfg(feature = "wasm-backend")]
 
@@ -80,4 +79,391 @@ fn flat_roundtrip_compiles() {
     let decoded = uplcrane::decode_program(&flat).expect("decode flat");
     let wasm = compile_program_to_wasm(&decoded).expect("compile to wasm");
     assert_eq!(&wasm[0..4], b"\0asm");
+}
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use uplcrane::ast::Builtin;
+use uplcrane::ir::{DirectCaseTarget, FuncKind, IrCaseBranch, IrExpr, IrFunc, IrModule, VarRef};
+
+/// Execute the real emitted module. Keep failures bounded even if a lowering
+/// regression turns a finite recursion into an infinite loop.
+fn assert_node_result(ir: IrModule, expected: i64) {
+    let wasm = uplcrane::compile_ir_to_wasm(&ir).expect("compile regression module");
+    let script = r#"
+const fs = require('node:fs');
+const bytes = fs.readFileSync(0);
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+const actual = instance.exports.run_entry();
+const expected = BigInt(process.argv[1]) * 2n; // fixnum representation
+if (actual !== expected || instance.exports.last_error() !== 0) {
+  throw new Error(`result=${actual} expected=${expected} error=${instance.exports.last_error()}`);
+}
+"#;
+    let mut child = Command::new("node")
+        .args(["-e", script, "--", &expected.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node is required for wasm-backend execution regressions");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&wasm)
+        .expect("write module to Node");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().expect("poll Node").is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("stop timed-out Node");
+            let output = child.wait_with_output().expect("collect timed-out Node");
+            panic!(
+                "Node regression exceeded 30 seconds: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().expect("collect Node output");
+    assert!(
+        output.status.success(),
+        "Node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn ir_func(id: u32, kind: FuncKind, env_len: u32, num_locals: u32, body: IrExpr) -> IrFunc {
+    IrFunc {
+        id,
+        kind,
+        param: matches!(kind, FuncKind::Closure).then_some(0),
+        env_len,
+        num_locals,
+        body,
+        readback: None,
+    }
+}
+
+fn local(id: u32) -> IrExpr {
+    IrExpr::Var(VarRef::Local(id))
+}
+
+fn binary(builtin: Builtin, a: IrExpr, b: IrExpr) -> IrExpr {
+    IrExpr::SaturatedBuiltin {
+        builtin,
+        args: vec![a, b],
+        steps: 0,
+    }
+}
+
+fn recursion_module(use_continue: bool) -> IrModule {
+    let decrement = binary(Builtin::SubtractInteger, local(0), IrExpr::Fixnum(1));
+    let recur = if use_continue {
+        IrExpr::LoopContinue {
+            args: vec![decrement],
+            steps: 0,
+        }
+    } else {
+        // Loop(1) and Closure share (env, arg) -> value. Store the closure
+        // before applying it so this specifically exercises call_indirect.
+        IrExpr::Let {
+            local: 1,
+            rhs: Box::new(IrExpr::MakeClosure {
+                func_id: 1,
+                captures: vec![],
+            }),
+            body: Box::new(IrExpr::Apply {
+                func: Box::new(local(1)),
+                arg: Box::new(decrement),
+            }),
+            steps: 0,
+        }
+    };
+    IrModule {
+        entry: 0,
+        constants: vec![],
+        functions: vec![
+            ir_func(
+                0,
+                FuncKind::Entry,
+                0,
+                0,
+                IrExpr::CallLoop {
+                    func_id: 1,
+                    env_captures: vec![],
+                    self_call: false,
+                    args: vec![IrExpr::Fixnum(20_000)],
+                    steps: 0,
+                },
+            ),
+            ir_func(
+                1,
+                FuncKind::Loop(1),
+                0,
+                2,
+                IrExpr::IfThenElse {
+                    cond: Box::new(binary(Builtin::EqualsInteger, local(0), IrExpr::Fixnum(0))),
+                    then_branch: Box::new(IrExpr::Fixnum(42)),
+                    else_branch: Box::new(recur),
+                    steps: 0,
+                },
+            ),
+        ],
+    }
+}
+
+#[test]
+fn loop_body_preserves_indirect_tail_calls() {
+    assert_node_result(recursion_module(false), 42);
+}
+
+#[test]
+fn loop_continue_and_value_exit_still_work() {
+    assert_node_result(recursion_module(true), 42);
+}
+
+#[test]
+fn case_excess_fields_apply_an_ordinary_closure() {
+    assert_node_result(
+        IrModule {
+            entry: 0,
+            constants: vec![],
+            functions: vec![
+                ir_func(
+                    0,
+                    FuncKind::Entry,
+                    0,
+                    0,
+                    IrExpr::Case {
+                        scrutinee: Box::new(IrExpr::Constr {
+                            tag: 0,
+                            fields: vec![IrExpr::Fixnum(20), IrExpr::Fixnum(22)],
+                        }),
+                        branches: vec![IrCaseBranch {
+                            direct: Some(DirectCaseTarget {
+                                func_id: 1,
+                                arity: 1,
+                                captures: vec![],
+                            }),
+                            fallback: IrExpr::Error,
+                        }],
+                    },
+                ),
+                ir_func(
+                    1,
+                    FuncKind::CaseTarget(1),
+                    0,
+                    1,
+                    IrExpr::MakeClosure {
+                        func_id: 2,
+                        captures: vec![VarRef::Local(0)],
+                    },
+                ),
+                ir_func(
+                    2,
+                    FuncKind::Closure,
+                    1,
+                    1,
+                    binary(Builtin::AddInteger, IrExpr::Var(VarRef::Env(0)), local(0)),
+                ),
+            ],
+        },
+        42,
+    );
+}
+
+#[test]
+fn case_partial_application_retains_its_target() {
+    assert_node_result(
+        IrModule {
+            entry: 0,
+            constants: vec![],
+            functions: vec![
+                ir_func(
+                    0,
+                    FuncKind::Entry,
+                    0,
+                    0,
+                    IrExpr::Apply {
+                        func: Box::new(IrExpr::Case {
+                            scrutinee: Box::new(IrExpr::Constr {
+                                tag: 0,
+                                fields: vec![IrExpr::Fixnum(20)],
+                            }),
+                            branches: vec![IrCaseBranch {
+                                direct: Some(DirectCaseTarget {
+                                    func_id: 1,
+                                    arity: 2,
+                                    captures: vec![],
+                                }),
+                                fallback: IrExpr::MakeClosure {
+                                    func_id: 2,
+                                    captures: vec![],
+                                },
+                            }],
+                        }),
+                        arg: Box::new(IrExpr::Fixnum(22)),
+                    },
+                ),
+                ir_func(
+                    1,
+                    FuncKind::CaseTarget(2),
+                    0,
+                    2,
+                    binary(Builtin::AddInteger, local(0), local(1)),
+                ),
+                // Match the lowerer's curry stages, including the final direct
+                // target reference, so planning must retain partial application.
+                ir_func(
+                    2,
+                    FuncKind::Closure,
+                    0,
+                    1,
+                    IrExpr::MakeClosure {
+                        func_id: 3,
+                        captures: vec![VarRef::Local(0)],
+                    },
+                ),
+                ir_func(
+                    3,
+                    FuncKind::Closure,
+                    1,
+                    1,
+                    IrExpr::CallCaseTarget {
+                        func_id: 1,
+                        env_captures: vec![],
+                        arg_vars: vec![VarRef::Env(0), VarRef::Local(0)],
+                    },
+                ),
+            ],
+        },
+        42,
+    );
+}
+
+#[test]
+fn negating_min_fixnum_promotes_before_checking_overflow() {
+    let product = binary(
+        Builtin::MultiplyInteger,
+        IrExpr::Fixnum(-1),
+        IrExpr::Fixnum(-(1i64 << 62)),
+    );
+    let body = binary(Builtin::SubtractInteger, product, IrExpr::Fixnum(1));
+    assert_node_result(
+        IrModule {
+            entry: 0,
+            constants: vec![],
+            functions: vec![ir_func(0, FuncKind::Entry, 0, 0, body)],
+        },
+        (1i64 << 62) - 1,
+    );
+}
+
+#[test]
+fn bool_first_byte_string_builtins_decode_bool_args() {
+    // Regression: the builtin slow path decoded Bool arguments
+    // (IntegerToByteString/ByteStringToInteger's bigEndian,
+    // And|Or|XorByteString's pad flag, WriteBits' bit) as integers
+    // (`int_to_i64`), trapping `E_NOT_INT` on the Bool Val encoding
+    // (VAL_TRUE=17 / VAL_FALSE=9). This fired in DOOM's automap the
+    // first time IntegerToByteString ran. Round-trip big/little
+    // endian and combine all three bitwise ops plus WriteBits into
+    // one integer result:
+    //   LE/BE round-trips of 4660: 4660 + 4660
+    //   AND [0x12,0x34]&[0x00,0xFF] = 0x0034, OR = 0x12FF, XOR = 0x12CB
+    //   WriteBits([0,0], [0,9], true) = [0x02,0x01] = 0x0201
+    //   total = 9320 + 52 + 4863 + 4811 + 513 = 19559
+    use uplcrane::ast::{Constant, Type};
+    fn saturated(builtin: Builtin, args: Vec<IrExpr>) -> IrExpr {
+        IrExpr::SaturatedBuiltin {
+            builtin,
+            args,
+            steps: 0,
+        }
+    }
+    let i2bs = |be: bool, v: i64| {
+        saturated(
+            Builtin::IntegerToByteString,
+            vec![IrExpr::Bool(be), IrExpr::Fixnum(2), IrExpr::Fixnum(v)],
+        )
+    };
+    let bs2i = |be: bool, bs: IrExpr| {
+        saturated(Builtin::ByteStringToInteger, vec![IrExpr::Bool(be), bs])
+    };
+    let bitwise = |builtin: Builtin, pad: bool, a: IrExpr, b: IrExpr| {
+        saturated(builtin, vec![IrExpr::Bool(pad), a, b])
+    };
+    let sum = |a: IrExpr, b: IrExpr| binary(Builtin::AddInteger, a, b);
+    let body = sum(
+        sum(
+            sum(bs2i(false, i2bs(false, 4660)), bs2i(true, i2bs(true, 4660))),
+            bs2i(
+                true,
+                bitwise(Builtin::AndByteString, false, i2bs(true, 4660), i2bs(true, 255)),
+            ),
+        ),
+        sum(
+            sum(
+                bs2i(
+                    true,
+                    bitwise(Builtin::OrByteString, true, i2bs(true, 4660), i2bs(true, 255)),
+                ),
+                bs2i(
+                    true,
+                    bitwise(Builtin::XorByteString, false, i2bs(true, 4660), i2bs(true, 255)),
+                ),
+            ),
+            bs2i(
+                true,
+                saturated(
+                    Builtin::WriteBits,
+                    vec![i2bs(true, 0), IrExpr::Const(0), IrExpr::Bool(true)],
+                ),
+            ),
+        ),
+    );
+    assert_node_result(
+        IrModule {
+            entry: 0,
+            constants: vec![Constant::ProtoList(
+                Type::Integer,
+                vec![Constant::Integer(0.into()), Constant::Integer(9.into())],
+            )],
+            functions: vec![ir_func(0, FuncKind::Entry, 0, 0, body)],
+        },
+        19559,
+    );
+}
+
+#[test]
+fn signed_word_wrap_preserves_fixnums_and_reduces_bigints() {
+    use uplcrane::ast::Constant;
+    let wrap = |x| {
+        let sum = binary(Builtin::AddInteger, x, IrExpr::Const(0));
+        let modulo = binary(Builtin::ModInteger, sum, IrExpr::Const(1));
+        binary(Builtin::SubtractInteger, modulo, IrExpr::Const(2))
+    };
+    let body = binary(
+        Builtin::AddInteger,
+        wrap(IrExpr::Fixnum(-13)),
+        wrap(IrExpr::Const(3)),
+    );
+    assert_node_result(
+        IrModule {
+            entry: 0,
+            constants: vec![
+                Constant::Integer((1u64 << 63).into()),
+                Constant::Integer((1u128 << 64).into()),
+                Constant::Integer((1u64 << 63).into()),
+                Constant::Integer(((1u128 << 64) - 7).into()),
+            ],
+            functions: vec![ir_func(0, FuncKind::Entry, 0, 0, body)],
+        },
+        -20,
+    );
 }
