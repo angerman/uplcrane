@@ -17,6 +17,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 import secrets
 import statistics
 import struct
@@ -55,6 +56,9 @@ MIN_POOL_UTXO_LOVELACE = 3_000_000
 SESSION_FUND_COOLDOWN_SEC = 30.0
 MAX_SIGNED_TX_HEX_CHARS = 16384
 MAX_PENDING_TXS = 2048
+MAX_NET_PKT_CHARS = 4096
+ROOM_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+VALID_NET_MODES = frozenset({"coop", "deathmatch"})
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -365,6 +369,7 @@ class HydraPartyConn:
         self.utxos: Dict[str, int] = {}  # "txhash#ix" -> lovelace (owned by self.wallet.addr)
         self.pending_utxo: Optional[Tuple[str, int, int]] = None  # optimistic chain head
         self.pending_txs: "collections.OrderedDict[str, float]" = collections.OrderedDict()
+        self.tx_rooms: "collections.OrderedDict[str, str]" = collections.OrderedDict()
         self.tx_waiters: Dict[str, "asyncio.Future[bool]"] = {}
         self._lock = asyncio.Lock()
 
@@ -483,6 +488,7 @@ class HydraPartyConn:
             self.head_status = "Closed"
             self.pending_utxo = None
             self.pending_txs.clear()
+            self.tx_rooms.clear()
         elif tag == "ReadyToFanout":
             self.head_status = "FanoutPossible"
         elif tag == "HeadIsFinalized":
@@ -491,6 +497,7 @@ class HydraPartyConn:
             self.utxos.clear()
             self.pending_utxo = None
             self.pending_txs.clear()
+            self.tx_rooms.clear()
         elif tag == "SnapshotConfirmed":
             snap = msg.get("snapshot") or {}
             merged = dict(snap.get("utxo") or {})
@@ -514,6 +521,7 @@ class HydraPartyConn:
             tid = tx.get("txId") if isinstance(tx, dict) else None
             if tid:
                 self.pending_txs.pop(tid, None)
+                self.tx_rooms.pop(tid, None)
                 fut = self.tx_waiters.pop(tid, None)
                 if fut is not None and not fut.done():
                     fut.set_result(False)
@@ -524,12 +532,18 @@ class HydraPartyConn:
             self.head_id = None
             self.pending_utxo = None
             self.pending_txs.clear()
+            self.tx_rooms.clear()
 
-    def _track_pending_tx(self, tx_hash: str):
+    def _track_pending_tx(self, tx_hash: str, room_id: Optional[str] = None):
         self.pending_txs[tx_hash] = time.monotonic()
         self.pending_txs.move_to_end(tx_hash)
         while len(self.pending_txs) > MAX_PENDING_TXS:
             self.pending_txs.popitem(last=False)
+        if room_id:
+            self.tx_rooms[tx_hash] = room_id
+            self.tx_rooms.move_to_end(tx_hash)
+            while len(self.tx_rooms) > MAX_PENDING_TXS:
+                self.tx_rooms.popitem(last=False)
 
     def _pick_party_utxo(self) -> Optional[Tuple[str, int, int]]:
         if self.pending_utxo is not None:
@@ -541,10 +555,12 @@ class HydraPartyConn:
         tx_h, ix_s = ref.split("#", 1)
         return tx_h, int(ix_s), ada
 
-    async def fund_session(self, dest_addr_bytes: bytes) -> Tuple[Optional[dict], Optional[str]]:
+    async def fund_session(self, dest_addr_bytes: bytes, room_id: Optional[str] = None) -> Tuple[Optional[dict], Optional[str]]:
         if not self.connected or self.head_status != "Open" or not self.wallet.loaded or self.writer is None:
             return None, "head not open"
         async with self._lock:
+            if not self.connected or self.head_status != "Open" or not self.wallet.loaded or self.writer is None:
+                return None, "head not open"
             if self.pending_utxo is None and not self.utxos:
                 await self._refresh_utxos()
             chosen = self._pick_party_utxo()
@@ -571,7 +587,7 @@ class HydraPartyConn:
                 self.tx_waiters.pop(new_hash, None)
                 return None, "submit failed"
             self.pending_utxo = (new_hash, 1, ada - SESSION_FUND_LOVELACE)
-            self._track_pending_tx(new_hash)
+            self._track_pending_tx(new_hash, room_id)
         try:
             ok = await asyncio.wait_for(fut, timeout=2.0)
             if not ok:
@@ -587,7 +603,7 @@ class HydraPartyConn:
             "return_addr_hex": self.wallet.addr_bytes.hex(),
         }, None
 
-    async def forward_signed_tx(self, tx_hash: str, cbor_hex: str) -> bool:
+    async def forward_signed_tx(self, tx_hash: str, cbor_hex: str, room_id: Optional[str] = None) -> bool:
         if not self.connected or self.head_status != "Open" or self.writer is None:
             return False
         payload = json.dumps({
@@ -597,18 +613,23 @@ class HydraPartyConn:
                 "cborHex": cbor_hex,
             },
         }).encode("utf-8")
-        try:
-            self.writer.write(_ws_frame(1, payload, mask=True))
-            await self.writer.drain()
-        except Exception:
-            return False
-        self._track_pending_tx(tx_hash)
+        async with self._lock:
+            if not self.connected or self.head_status != "Open" or self.writer is None:
+                return False
+            try:
+                self.writer.write(_ws_frame(1, payload, mask=True))
+                await self.writer.drain()
+            except Exception:
+                return False
+            self._track_pending_tx(tx_hash, room_id)
         return True
 
-    async def submit_l2_checkpoint(self, meta: dict) -> Optional[str]:
+    async def submit_l2_checkpoint(self, meta: dict, room_id: Optional[str] = None) -> Optional[str]:
         if not self.connected or self.head_status != "Open" or not self.wallet.loaded or self.writer is None:
             return None
         async with self._lock:
+            if not self.connected or self.head_status != "Open" or not self.wallet.loaded or self.writer is None:
+                return None
             if self.pending_utxo is None and not self.utxos:
                 await self._refresh_utxos()
             chosen = self._pick_party_utxo()
@@ -630,7 +651,7 @@ class HydraPartyConn:
             except Exception:
                 return None
             self.pending_utxo = (new_hash, 0, ada)
-            self._track_pending_tx(new_hash)
+            self._track_pending_tx(new_hash, room_id)
             return new_hash
 
 
@@ -641,7 +662,7 @@ class HeadPair:
         base = BASE_API_PORT + (idx - 1) * 100
         self.a = HydraPartyConn(idx, "a", base + 1, PartyWallet(idx, "a", CRED_DIR), self._event)
         self.b = HydraPartyConn(idx, "b", base + 2, PartyWallet(idx, "b", CRED_DIR), self._event)
-        self.room_id: Optional[str] = None
+        self.room_ids: set = set()
         self.seen_snapshots: set = set()
 
     def _event(self, head_idx: int, side: str, kind: str, data: dict):
@@ -656,12 +677,16 @@ class HeadPair:
             # Measure latency from earliest matching pending tx on either side.
             now = time.monotonic()
             lat_ms = None
+            target_rooms: set = set()
             for tid in data.get("tx_ids") or []:
                 for conn in (self.a, self.b):
                     t0 = conn.pending_txs.pop(tid, None)
                     if t0 is not None:
                         lat_ms = round((now - t0) * 1000.0, 2)
-            self.on_snapshot(self, sn, data.get("tx_ids") or [], lat_ms)
+                    rid = conn.tx_rooms.pop(tid, None)
+                    if rid:
+                        target_rooms.add(rid)
+            self.on_snapshot(self, sn, data.get("tx_ids") or [], lat_ms, target_rooms)
 
     @property
     def is_active(self) -> bool:
@@ -687,6 +712,7 @@ class ClientConn:
         self.player: int = 0
         self.room: Optional["Room"] = None
         self.tx_mode: str = "checkpoint"  # "checkpoint" | "per_frame"
+        self.net_mode: str = "deathmatch"  # "coop" | "deathmatch"
         self.last_active = time.monotonic()
         self.limiter = RateLimiter(MAX_MSGS_PER_SEC, MSG_BURST, max_keys=1)
 
@@ -710,12 +736,17 @@ class ClientConn:
 
 
 class Room:
-    def __init__(self, room_id: str, head: HeadPair):
+    def __init__(self, room_id: str, head: HeadPair, solo: bool = False, party_slot: int = 0):
         self.id = room_id
         self.head = head
+        self.solo = solo
+        self.party_slot = party_slot
         self.players: List[Optional[ClientConn]] = [None, None]
         self.created_at = time.monotonic()
         self.last_active = self.created_at
+
+    def party_for(self, player: int) -> HydraPartyConn:
+        return self.head.party(self.party_slot if self.solo else player)
 
     @property
     def count(self) -> int:
@@ -723,7 +754,7 @@ class Room:
 
     @property
     def is_full(self) -> bool:
-        return self.players[0] is not None and self.players[1] is not None
+        return (not self.solo) and self.players[0] is not None and self.players[1] is not None
 
     async def broadcast(self, obj: dict):
         for p in self.players:
@@ -749,7 +780,7 @@ class RelayServer:
         self.recent_latencies_ms: "collections.deque[float]" = collections.deque(maxlen=512)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
-    def _on_snapshot(self, head: HeadPair, snap_no: int, tx_ids: List[str], lat_ms: Optional[float]):
+    def _on_snapshot(self, head: HeadPair, snap_no: int, tx_ids: List[str], lat_ms: Optional[float], target_rooms: Optional[set] = None):
         n = len(tx_ids)
         if n > 0:
             now = time.monotonic()
@@ -762,8 +793,7 @@ class RelayServer:
                 self.peak_tps = float(tps_1s)
         if lat_ms is not None:
             self.recent_latencies_ms.append(lat_ms)
-        if head.room_id and head.room_id in self.rooms and self._loop is not None:
-            room = self.rooms[head.room_id]
+        if head.room_ids and self._loop is not None:
             evt = {
                 "type": "snapshot_confirmed",
                 "snapshot": snap_no,
@@ -773,7 +803,11 @@ class RelayServer:
             }
             if tx_ids:
                 evt["tx_id"] = tx_ids[0]
-            self._loop.create_task(room.broadcast(evt))
+            recipients = (target_rooms & head.room_ids) if target_rooms else head.room_ids
+            for rid in list(recipients):
+                room = self.rooms.get(rid)
+                if room is not None:
+                    self._loop.create_task(room.broadcast(evt))
 
     def stats(self) -> dict:
         now = time.monotonic()
@@ -798,7 +832,8 @@ class RelayServer:
         live_tps = round(len(self.recent_tx_times) / 60.0, 3)
         med = round(statistics.median(self.recent_latencies_ms), 2) if self.recent_latencies_ms else None
         active_rooms = sum(1 for r in self.rooms.values() if r.is_full)
-        waiting_rooms = sum(1 for r in self.rooms.values() if r.count == 1)
+        waiting_rooms = sum(1 for r in self.rooms.values() if (not r.solo) and r.count == 1)
+        solo_rooms = sum(1 for r in self.rooms.values() if r.solo)
         open_head_ids = sorted({
             hid for h in self.heads if h.is_open
             for hid in (h.a.head_id or h.b.head_id,) if hid
@@ -815,21 +850,55 @@ class RelayServer:
             "median_snapshot_ms": med,
             "rooms_active": active_rooms,
             "rooms_waiting": waiting_rooms,
+            "rooms_solo": solo_rooms,
         }
 
-    def _pick_free_head(self) -> Optional[HeadPair]:
-        # Prefer open heads with loaded wallets, then any active free head.
-        free = [h for h in self.heads if h.room_id is None]
-        if not free:
+    def _head_has_2p(self, head: HeadPair) -> bool:
+        return any((not self.rooms[rid].solo) for rid in head.room_ids if rid in self.rooms)
+
+    def _pick_solo_party_slot(self, head: HeadPair) -> int:
+        c0 = 0
+        c1 = 0
+        for rid in head.room_ids:
+            r = self.rooms.get(rid)
+            if r is None:
+                continue
+            if r.solo:
+                if r.party_slot == 0:
+                    c0 += 1
+                else:
+                    c1 += 1
+            else:
+                c0 += 1
+                c1 += 1
+        if c0 != c1:
+            return 0 if c0 < c1 else 1
+        b0 = head.a._pick_party_utxo()
+        b1 = head.b._pick_party_utxo()
+        l0 = b0[2] if b0 else 0
+        l1 = b1[2] if b1 else 0
+        return 0 if l0 >= l1 else 1
+
+    def _pick_free_head(self, allow_share: bool = False) -> Optional[HeadPair]:
+        if allow_share:
+            # Prefer open free heads first; if all heads are occupied, share an open head cleanly.
+            if not self.heads:
+                return None
+            return min(
+                self.heads,
+                key=lambda h: (not h.is_open, len(h.room_ids) > 0, self._head_has_2p(h), not h.is_active, len(h.room_ids), h.idx),
+            )
+        # For 2P rooms, only pick a head without another 2P room; prefer completely free open heads.
+        candidates = [h for h in self.heads if not self._head_has_2p(h)]
+        if not candidates:
             return None
-        free.sort(key=lambda h: (not h.is_open, not h.is_active, h.idx))
-        return free[0]
+        candidates.sort(key=lambda h: (not h.is_open, len(h.room_ids) > 0, not h.is_active, len(h.room_ids), h.idx))
+        return candidates[0]
 
     def _release_room(self, room: Room):
         if self.waiting_room_id == room.id:
             self.waiting_room_id = None
-        if room.head.room_id == room.id:
-            room.head.room_id = None
+        room.head.room_ids.discard(room.id)
         self.rooms.pop(room.id, None)
 
     async def _reap_idle_loop(self):
@@ -837,9 +906,10 @@ class RelayServer:
             await asyncio.sleep(15.0)
             now = time.monotonic()
             for room in list(self.rooms.values()):
-                limit = ACTIVE_IDLE_SEC if room.is_full else WAITING_IDLE_SEC
+                limit = ACTIVE_IDLE_SEC if (room.is_full or room.solo) else WAITING_IDLE_SEC
                 if now - room.last_active > limit:
-                    await room.broadcast({"type": "peer_left", "reason": "idle"})
+                    if not room.solo:
+                        await room.broadcast({"type": "peer_left", "reason": "idle"})
                     for p in list(room.players):
                         if p is not None:
                             await p.close()
@@ -981,14 +1051,16 @@ class RelayServer:
                 pass
 
     async def _assign_room(self, conn: ClientConn, query: Dict[str, List[str]]) -> Optional[Room]:
-        req_room = (query.get("room") or [""])[0].strip()
-        if req_room:
-            if len(req_room) > 32 or not all(c in "0123456789abcdefABCDEF-_" for c in req_room):
+        is_solo = (query.get("mode") or [""])[0].strip().lower() == "solo"
+        raw_room = (query.get("room") or [""])[0].strip()
+        if raw_room:
+            if not ROOM_CODE_RE.match(raw_room):
                 await conn.send_json({"type": "error", "message": "invalid room"})
                 return None
+            req_room = raw_room.lower()
             existing = self.rooms.get(req_room)
             if existing is not None:
-                if existing.is_full:
+                if is_solo or existing.solo or existing.is_full:
                     await conn.send_json({"type": "error", "message": "room full"})
                     return None
                 slot = 0 if existing.players[0] is None else 1
@@ -997,22 +1069,40 @@ class RelayServer:
                 conn.room = existing
                 existing.last_active = time.monotonic()
                 return existing
-            head = self._pick_free_head()
+            head = self._pick_free_head(allow_share=is_solo)
             if head is None:
                 await conn.send_json({"type": "error", "message": "no rooms available"})
                 return None
-            room = Room(req_room, head)
-            head.room_id = room.id
+            party_slot = self._pick_solo_party_slot(head) if is_solo else 0
+            room = Room(req_room, head, solo=is_solo, party_slot=party_slot)
+            head.room_ids.add(room.id)
             room.players[0] = conn
             conn.player = 0
             conn.room = room
             self.rooms[room.id] = room
             return room
 
+        if is_solo:
+            head = self._pick_free_head(allow_share=True)
+            if head is None:
+                await conn.send_json({"type": "error", "message": "no rooms available"})
+                return None
+            rid = "s-" + secrets.token_hex(4)
+            while rid in self.rooms:
+                rid = "s-" + secrets.token_hex(4)
+            party_slot = self._pick_solo_party_slot(head)
+            room = Room(rid, head, solo=True, party_slot=party_slot)
+            head.room_ids.add(rid)
+            room.players[0] = conn
+            conn.player = 0
+            conn.room = room
+            self.rooms[rid] = room
+            return room
+
         # Auto-matchmaking queue
         if self.waiting_room_id and self.waiting_room_id in self.rooms:
             room = self.rooms[self.waiting_room_id]
-            if not room.is_full:
+            if not room.solo and not room.is_full:
                 slot = 0 if room.players[0] is None else 1
                 room.players[slot] = conn
                 conn.player = slot
@@ -1021,13 +1111,15 @@ class RelayServer:
                 self.waiting_room_id = None
                 return room
 
-        head = self._pick_free_head()
+        head = self._pick_free_head(allow_share=False)
         if head is None:
             await conn.send_json({"type": "error", "message": "no rooms available"})
             return None
         rid = secrets.token_hex(4)
-        room = Room(rid, head)
-        head.room_id = rid
+        while rid in self.rooms:
+            rid = secrets.token_hex(4)
+        room = Room(rid, head, solo=False)
+        head.room_ids.add(rid)
         room.players[0] = conn
         conn.player = 0
         conn.room = room
@@ -1038,10 +1130,24 @@ class RelayServer:
     async def _run_player(self, conn: ClientConn, query: Dict[str, List[str]]):
         if (query.get("tx_mode") or [""])[0] == "per_frame":
             conn.tx_mode = "per_frame"
+        q_net_mode = (query.get("net_mode") or [""])[0].strip().lower()
+        if q_net_mode in VALID_NET_MODES:
+            conn.net_mode = q_net_mode
         room = await self._assign_room(conn, query)
         if room is None:
             return
-        if room.is_full:
+        if room.solo:
+            await conn.send_json({
+                "type": "matched",
+                "room": room.id,
+                "player": 0,
+                "solo": True,
+                "head_open": room.head.is_open,
+                "tx_mode": conn.tx_mode,
+                "net_mode": conn.net_mode,
+                "peer_connected": False,
+            })
+        elif room.is_full:
             for idx, p in enumerate(room.players):
                 if p is not None:
                     await p.send_json({
@@ -1050,10 +1156,17 @@ class RelayServer:
                         "player": idx,
                         "head_open": room.head.is_open,
                         "tx_mode": p.tx_mode,
+                        "net_mode": p.net_mode,
                         "peer_connected": True,
                     })
         else:
-            await conn.send_json({"type": "queued", "room": room.id, "player": conn.player, "tx_mode": conn.tx_mode})
+            await conn.send_json({
+                "type": "queued",
+                "room": room.id,
+                "player": conn.player,
+                "tx_mode": conn.tx_mode,
+                "net_mode": conn.net_mode,
+            })
 
         while True:
             raw = await _ws_read_msg(conn.reader, conn.writer, MAX_FRAME_BYTES)
@@ -1074,10 +1187,79 @@ class RelayServer:
                 await conn.send_json({"type": "pong", "ts": msg.get("ts")})
                 continue
             if mtype == "config":
+                updated = False
                 mode = msg.get("tx_mode")
                 if mode in ("checkpoint", "per_frame"):
                     conn.tx_mode = mode
-                    await conn.send_json({"type": "config_ack", "tx_mode": conn.tx_mode})
+                    updated = True
+                nm = msg.get("net_mode")
+                if isinstance(nm, str) and nm.lower() in VALID_NET_MODES:
+                    conn.net_mode = nm.lower()
+                    updated = True
+                if updated:
+                    await conn.send_json({
+                        "type": "config_ack",
+                        "tx_mode": conn.tx_mode,
+                        "net_mode": conn.net_mode,
+                    })
+                continue
+            if mtype == "net_pkt":
+                data = msg.get("data")
+                seq = msg.get("seq", 0)
+                if (
+                    not isinstance(data, str)
+                    or len(data) == 0
+                    or len(data) > MAX_NET_PKT_CHARS
+                    or not isinstance(seq, int)
+                    or isinstance(seq, bool)
+                    or seq < 0
+                ):
+                    await conn.send_json({"type": "error", "message": "invalid net_pkt"})
+                    continue
+                if not room.solo:
+                    other = room.players[1 - conn.player]
+                    if other is not None:
+                        try:
+                            await other.send_json({
+                                "type": "net_pkt",
+                                "from": conn.player,
+                                "data": data,
+                                "seq": seq,
+                            })
+                        except Exception:
+                            pass
+                continue
+            if mtype == "match_ready":
+                nm = msg.get("net_mode")
+                if isinstance(nm, str) and nm.lower() in VALID_NET_MODES:
+                    nm = nm.lower()
+                else:
+                    nm = conn.net_mode
+                skill = msg.get("skill")
+                if skill is not None and (not isinstance(skill, int) or isinstance(skill, bool) or skill < 0 or skill > 4):
+                    await conn.send_json({"type": "error", "message": "invalid match_ready"})
+                    continue
+                mp = msg.get("map")
+                if mp is not None:
+                    if isinstance(mp, bool) or (not isinstance(mp, int) and not isinstance(mp, str)):
+                        await conn.send_json({"type": "error", "message": "invalid match_ready"})
+                        continue
+                    if isinstance(mp, str) and len(mp) > 32:
+                        await conn.send_json({"type": "error", "message": "invalid match_ready"})
+                        continue
+                if not room.solo:
+                    other = room.players[1 - conn.player]
+                    if other is not None:
+                        try:
+                            await other.send_json({
+                                "type": "match_ready",
+                                "from": conn.player,
+                                "net_mode": nm,
+                                "skill": skill,
+                                "map": mp,
+                            })
+                        except Exception:
+                            pass
                 continue
             if mtype == "register_session":
                 pubkey_hex = msg.get("pubkey_hex")
@@ -1089,7 +1271,7 @@ class RelayServer:
                     continue
                 pkh = hashlib.blake2b(bytes.fromhex(pubkey_hex), digest_size=28).digest()
                 dest_addr_bytes = b"\x60" + pkh  # Preview/testnet enterprise key address
-                funded, err = await room.head.party(conn.player).fund_session(dest_addr_bytes)
+                funded, err = await room.party_for(conn.player).fund_session(dest_addr_bytes, room_id=room.id)
                 if err is not None:
                     await conn.send_json({"type": "error", "message": err})
                 else:
@@ -1116,7 +1298,7 @@ class RelayServer:
                 except Exception:
                     await conn.send_json({"type": "error", "message": "malformed transaction cbor"})
                     continue
-                other = room.players[1 - conn.player]
+                other = room.players[1 - conn.player] if not room.solo else None
                 if other is not None:
                     try:
                         await other.send_json({
@@ -1128,7 +1310,7 @@ class RelayServer:
                         })
                     except Exception:
                         pass
-                if await room.head.party(conn.player).forward_signed_tx(tx_hash, cbor_hex.lower()):
+                if await room.party_for(conn.player).forward_signed_tx(tx_hash, cbor_hex.lower(), room_id=room.id):
                     await conn.send_json({
                         "type": "l2_submitted",
                         "gametic": gametic,
@@ -1143,7 +1325,7 @@ class RelayServer:
                 cmd = msg.get("cmd")
                 if not isinstance(gametic, int) or gametic < 0 or gametic > 10_000_000:
                     continue
-                other = room.players[1 - conn.player]
+                other = room.players[1 - conn.player] if not room.solo else None
                 if other is not None:
                     try:
                         await other.send_json({
@@ -1169,7 +1351,7 @@ class RelayServer:
                         "p": conn.player,
                         "c": json.dumps(cmd, separators=(",", ":"))[:60] if cmd is not None else "",
                     }
-                    tx_hash = await room.head.party(conn.player).submit_l2_checkpoint(meta)
+                    tx_hash = await room.party_for(conn.player).submit_l2_checkpoint(meta, room_id=room.id)
                     if tx_hash:
                         await conn.send_json({
                             "type": "l2_submitted",
