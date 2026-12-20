@@ -37,6 +37,8 @@ fn emits_valid_module_with_guest_exports() {
         "key_mask",
         "last_error",
         "sound_ptr",
+        "init_net",
+        "net_tick",
     ] {
         assert!(
             contains(&wasm, export.as_bytes()),
@@ -538,5 +540,101 @@ fn signed_word_wrap_preserves_fixnums_and_reduces_bigints() {
             functions: vec![ir_func(0, FuncKind::Entry, 0, 0, body)],
         },
         -20,
+    );
+}
+
+/// Run a text UPLC program through the backend and assert the given
+/// JS statements against its exports in Node.
+fn assert_node_net(src: &str, assertions: &str) {
+    let wasm = compile_src(src);
+    let script = format!(
+        r#"
+const fs = require('node:fs');
+const bytes = fs.readFileSync(0);
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {{}});
+const ex = instance.exports;
+if (typeof ex.init_net !== 'function') throw new Error('missing init_net export');
+if (typeof ex.net_tick !== 'function') throw new Error('missing net_tick export');
+{assertions}
+if (ex.last_error() !== 0) throw new Error(`last_error=${{ex.last_error()}}`);
+"#
+    );
+    let mut child = Command::new("node")
+        .args(["-e", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node is required for wasm-backend execution tests");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&wasm)
+        .expect("write module to Node");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().expect("poll Node").is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("stop timed out Node");
+            let output = child.wait_with_output().expect("collect timed out Node");
+            panic!(
+                "net assertions timed out: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().expect("collect Node");
+    assert!(
+        output.status.success(),
+        "net assertions failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn init_net_and_net_tick_apply_curried_fields_6_and_7() {
+    // Full 8-field entry: init_net ignores its three args (unit),
+    // net_tick returns tic + p0 + p1. init_net is called WITHOUT a
+    // prior init() (standalone path installs the roots itself).
+    let src = "(program 1.1.0 (constr 0 \
+        (lam a (con integer 0)) \
+        (lam a (con integer 0)) \
+        (lam u (constr 0 (con integer 0) (con integer 0))) \
+        (lam k (con integer 0)) \
+        (lam k (con integer 0)) \
+        (lam u (con integer 0)) \
+        (lam a (lam b (lam c (con integer 0)))) \
+        (lam t (lam p0 (lam p1 [(builtin addInteger) [(builtin addInteger) t p0] p1])))))";
+    assert_node_net(
+        src,
+        r#"
+const ir = ex.init_net(16, 100, 5);
+if (ir !== 0) throw new Error(`init_net=${ir} expected=0`);
+const s = ex.net_tick(10, 20, 12);
+if (s !== 42) throw new Error(`net_tick=${s} expected=42`);
+"#,
+    );
+}
+
+#[test]
+fn init_net_and_net_tick_are_noops_on_legacy_entries() {
+    // Legacy 3-field entry (no optional slots): both net exports
+    // must return 0 without trapping, and init() still works.
+    let src = "(program 1.1.0 (constr 0 \
+        (lam a (con integer 0)) \
+        (lam a (con integer 0)) \
+        (lam u (constr 0 (con integer 0) (con integer 0)))))";
+    assert_node_net(
+        src,
+        r#"
+if (ex.init_net(16, 100, 5) !== 0) throw new Error('init_net not noop');
+if (ex.net_tick(1, 2, 3) !== 0) throw new Error('net_tick not noop');
+ex.init(0, 0);
+if (ex.net_tick(4, 5, 6) !== 0) throw new Error('net_tick not noop after init');
+"#,
     );
 }

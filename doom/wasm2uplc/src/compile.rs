@@ -1636,10 +1636,13 @@ fn resolve_debruijn<'a>(t: &'a mut Term, scope: &mut Vec<&'a str>) -> Result<()>
 }
 
 /// Lower a parsed module to a top-level
-/// `Constr 0 [init_fn, tick_fn, fb_info_fn, key_down?, key_up?, sound_ptr?]`
-/// program (the optional fields are present only when the module
-/// exports `doom_guest_key_down` / `doom_guest_key_up` /
-/// `doom_guest_sound_ptr`; absent slots in an extended entry are 0).
+/// `Constr 0 [init_fn, tick_fn, fb_info_fn, key_down?, key_up?, sound_ptr?,
+/// init_net?, net_tick?]` program (the optional fields are present only
+/// when the module exports `doom_guest_key_down` / `doom_guest_key_up` /
+/// `doom_guest_sound_ptr` / `doom_guest_init_net` /
+/// `doom_guest_net_tick`; absent slots in an extended entry are 0, and
+/// the net slots 6/7 are emitted only when at least one net export
+/// exists, so legacy entries keep their exact 3/6-field shapes).
 ///
 /// Runs on a dedicated 64 MiB-stack thread: `seq` recurses over every
 /// instruction in a sequence (PureDOOM's largest function has ~6.4k) and
@@ -1870,11 +1873,86 @@ fn lower_module_inner(m: &Module, cfg: &LowerConfig) -> Result<Program> {
             None => None,
         }
     };
+    // Optional netplay exports, slots 6=init_net(wad_ptr, wad_len, cfg)
+    // and 7=net_tick(tic, p0_cmd, p1_cmd) -> i32 state. init_net is a
+    // standalone alternative to init_fn (void result, sequenced to
+    // unit like key_down); net_tick returns its i32 result directly
+    // (fixnum-encoded by the generic export call, like tick).
+    let init_net_fn = {
+        let p = c.names.fresh();
+        let l = c.names.fresh();
+        let g = c.names.fresh();
+        match exported_call(
+            &mut c,
+            &pack_var,
+            "doom_guest_init_net",
+            vec![var(&p), var(&l), var(&g)],
+        )? {
+            Some(call) => {
+                // init_net is a standalone alternative to init_fn, so
+                // it must run the same seeding effects init_fn runs
+                // (shadow SP, guest globals, active data segments)
+                // before any guest code executes; without them the
+                // guest runs on zeroed static data. Seeding is
+                // idempotent and init_fn is left untouched.
+                let mut effects: Vec<Term> = Vec::new();
+                effects.push(b2(Builtin::MemStore64, int(sp_cell), int(shadow_base)));
+                for (i, gl) in m.globals.iter().enumerate() {
+                    effects.push(c.slot_store(
+                        gl.ty,
+                        c.global_slot_addr(i as u32),
+                        int(global_values[i]),
+                    ));
+                }
+                for d in &m.datas {
+                    if !d.active {
+                        continue;
+                    }
+                    let off = const_eval(&d.offset_ops, &global_values)?;
+                    let mut at = off;
+                    for chunk in d.data.chunks(32768) {
+                        effects.push(b2(
+                            Builtin::MemInit,
+                            int(at),
+                            Term::Constant(Constant::ByteString(chunk.to_vec())),
+                        ));
+                        at += chunk.len() as i64;
+                    }
+                }
+                effects.push(call);
+                Some(lam_chain(&[p, l, g], seq(&mut c.names, effects, unit())))
+            }
+            None => None,
+        }
+    };
+    let net_tick_fn = {
+        let t = c.names.fresh();
+        let a = c.names.fresh();
+        let b = c.names.fresh();
+        match exported_call(
+            &mut c,
+            &pack_var,
+            "doom_guest_net_tick",
+            vec![var(&t), var(&a), var(&b)],
+        )? {
+            Some(call) => Some(lam_chain(&[t, a, b], call)),
+            None => None,
+        }
+    };
     let mut fields = vec![init_fn, tick_fn, fb_info_fn];
-    if key_down_fn.is_some() || key_up_fn.is_some() || sound_ptr_fn.is_some() {
+    if key_down_fn.is_some()
+        || key_up_fn.is_some()
+        || sound_ptr_fn.is_some()
+        || init_net_fn.is_some()
+        || net_tick_fn.is_some()
+    {
         fields.push(key_down_fn.unwrap_or_else(|| int(0)));
         fields.push(key_up_fn.unwrap_or_else(|| int(0)));
         fields.push(sound_ptr_fn.unwrap_or_else(|| int(0)));
+        if init_net_fn.is_some() || net_tick_fn.is_some() {
+            fields.push(init_net_fn.unwrap_or_else(|| int(0)));
+            fields.push(net_tick_fn.unwrap_or_else(|| int(0)));
+        }
     }
 
     let top = Term::Constr { tag: 0, fields };

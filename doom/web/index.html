@@ -66,6 +66,15 @@
     max-width: calc(100vw - 205px); white-space: nowrap; overflow: hidden;
   }
   #hydraPill:hover { border-color: #ffb000; }
+  #netPill {
+    position: absolute; top: calc(max(10px, env(safe-area-inset-top)) + 36px); left: 50%;
+    transform: translateX(-50%); z-index: 30; display: none;
+    background: rgba(12,12,12,.78); color: #d8d8d8; border: 1px solid #3ee08f;
+    border-radius: 999px; padding: 5px 12px; font-size: 11px; letter-spacing: .04em;
+    white-space: nowrap; pointer-events: none; max-width: 94vw; overflow: hidden;
+  }
+  #netPill.on { display: block; }
+  #netPill .sync { color: #ffb000; font-weight: 700; }
   #hydraPill .dot {
     flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: #ffb000;
   }
@@ -279,6 +288,7 @@
   <button id="hydraPill" type="button" title="Cardano Preview Hydra L2 — open Hydra panel">
     <span class="dot"></span><span>HYDRA L2 ·</span><span class="st" id="hydraPillState">STANDBY</span><span id="hydraPillTps">· — TPS · — ms</span>
   </button>
+  <div id="netPill" aria-live="off"><span id="netPillText">P1 100♥ 0F | DM | P2 100♥ 0F</span><span class="sync" id="netSync"></span></div>
   <button id="hudToggle" class="top-btn" type="button" title="Show/hide info">HUD</button>
   <button id="padToggle" class="top-btn" type="button" title="Show/hide touch joypad">PAD</button>
   <button id="hptToggle" class="top-btn" type="button" aria-pressed="false" title="Haptic feedback on/off">HPT OFF</button>

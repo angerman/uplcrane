@@ -1134,9 +1134,50 @@ fn doom_guest_end_to_end_lowering_gate() {
     let root = lazy.execute_val_in_ctx(&mut ctx).expect("doom entry");
     let (tag, fields) = ctx.raw_constr_fields(root).expect("doom root");
     assert_eq!(tag, 0);
-    // The DOOM guest exports the key/sound wrappers, so its entry
-    // carries the full optional tail [key_down, key_up, sound_ptr].
-    assert_eq!(fields.len(), 6);
+    // The DOOM guest exports the key/sound wrappers and the net
+    // wrappers, so its entry carries the full optional tail
+    // [key_down, key_up, sound_ptr, init_net, net_tick].
+    assert_eq!(fields.len(), 8);
+    // Netplay smoke on the real guest (when the WAD is present):
+    // init_net via fields[6], then three lockstep net_tick calls via
+    // fields[7]; fb_info must report gametic == 3.
+    let wad_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("doom/assets/freedoom1.wad");
+    if let Ok(wad) = std::fs::read(&wad_path) {
+        let fields: Vec<_> = fields.to_vec();
+        ctx.linear_mem_mut()[16 * 1024 * 1024..16 * 1024 * 1024 + wad.len()].copy_from_slice(&wad);
+        let cfg = (2 << 3) | (1 << 6) | (1 << 10); // slot 0, coop, skill 2, E1M1
+        let v = lazy
+            .call_closure_in_ctx(fields[6], encode_fixnum(16 * 1024 * 1024), &mut ctx)
+            .expect("init_net wad_ptr");
+        let v = lazy
+            .call_closure_in_ctx(v, encode_fixnum(wad.len() as i64), &mut ctx)
+            .expect("init_net wad_len");
+        let _v = lazy
+            .call_closure_in_ctx(v, encode_fixnum(cfg), &mut ctx)
+            .expect("init_net cfg");
+        // packed ticcmd: fwd=50 | buttons(attack)=1<<24
+        let cmd0 = 50 | (1 << 24);
+        let cmd1 = 50 | (25 << 8) | (1 << 24);
+        for tic in 1..=3i64 {
+            let v = lazy
+                .call_closure_in_ctx(fields[7], encode_fixnum(tic), &mut ctx)
+                .expect("net_tick tic");
+            let v = lazy
+                .call_closure_in_ctx(v, encode_fixnum(cmd0), &mut ctx)
+                .expect("net_tick p0");
+            let v = lazy
+                .call_closure_in_ctx(v, encode_fixnum(cmd1), &mut ctx)
+                .expect("net_tick p1");
+            assert_eq!((v as i64) >> 1, 0x6464, "net_tick state hp=100/100");
+        }
+        let out = lazy
+            .call_closure_in_ctx(fields[2], VAL_UNIT, &mut ctx)
+            .expect("fb_info after net tics");
+        let (_, fb_fields) = ctx.raw_constr_fields(out).expect("fb_info Constr 0");
+        assert_eq!((fb_fields[1] as i64) >> 1, 3, "gametic after 3 net tics");
+    }
     let _ = VAL_UNIT;
     eprintln!(
         "doom gate: flat {} bytes, parse+lower {:?}, lazy init {:?}, tick/fb smoke next",
@@ -1249,4 +1290,75 @@ fn sound_ptr_export_extends_entry_to_six_fields() {
     assert_eq!(fields[4], encode_fixnum(0));
     let out = lazy.call_closure_in_ctx(fields[5], VAL_UNIT, &mut ctx).expect("sound_ptr_fn");
     assert_eq!((out as i64) >> 1, 4242);
+}
+
+#[test]
+fn net_exports_extend_entry_to_eight_fields() {
+    // A module exporting doom_guest_init_net (3 i32 params, void) and
+    // doom_guest_net_tick (3 i32 params -> i32 sum) lowers to
+    // Constr 0 [init, tick, fb_info, 0, 0, 0, init_net_fn, net_tick_fn]:
+    // slots 3..5 are fixnum 0 (key/sound absent), slot 6 sequences its
+    // call to unit, slot 7 returns the i32 result fixnum-encoded.
+    let mut b = Builder::new();
+    let t_tick = b.ty(&[I32], &[I32]);
+    let t_init = b.ty(&[I32, I32], &[]);
+    let t0 = b.ty(&[], &[I32]);
+    let t_net_init = b.ty(&[I32, I32, I32], &[]);
+    let t_net_tick = b.ty(&[I32, I32, I32], &[I32]);
+    let f_tick = b.func(t_tick, &[], &i32c(7));
+    let f_init = b.func(t_init, &[], &[]);
+    let f_fb = b.func(t0, &[], &i32c(65536));
+    let f_gt = b.func(t0, &[], &i32c(7));
+    let f_net_init = b.func(t_net_init, &[], &[]);
+    // net_tick body: local.get 0, local.get 1, i32.add, local.get 2, i32.add
+    let sum_body = cat(&[
+        &[0x20, 0x00],
+        &[0x20, 0x01],
+        &[0x6a],
+        &[0x20, 0x02],
+        &[0x6a],
+    ]);
+    let f_net_tick = b.func(t_net_tick, &[], &sum_body);
+    b.exports.push(("memory".into(), 2, 0));
+    b.exports.push(("doom_guest_init".into(), 0, f_init));
+    b.exports.push(("doom_guest_tick".into(), 0, f_tick));
+    b.exports.push(("doom_guest_fb_ptr".into(), 0, f_fb));
+    b.exports.push(("doom_guest_gametic".into(), 0, f_gt));
+    b.exports.push(("doom_guest_init_net".into(), 0, f_net_init));
+    b.exports.push(("doom_guest_net_tick".into(), 0, f_net_tick));
+    let wasm = b.build();
+
+    let m = parse_module(&wasm).expect("parse");
+    let prog = lower_module(&m, &LowerConfig { mem_bytes: Some(65536) }).expect("lower");
+    let flat = uplcrane::encode_program(&prog);
+    let decoded = uplcrane::decode_program(&flat).expect("decode");
+    let ir = lower_program(&decoded).expect("ir");
+    let mut lazy = JitEngine::new().expect("engine").compile_lazy(
+        ir,
+        JitConfig {
+            track_budget: false,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        },
+    ).expect("lazy");
+    let mut ctx = lazy.new_ctx(ExBudget::unlimited());
+    ctx.resize_linear_mem(65536);
+    let root = lazy.execute_val_in_ctx(&mut ctx).expect("entry");
+    let (tag, fields) = ctx.raw_constr_fields(root).expect("root Constr 0");
+    let fields: Vec<_> = fields.to_vec();
+    assert_eq!(tag, 0);
+    assert_eq!(fields.len(), 8);
+    assert_eq!(fields[3], encode_fixnum(0));
+    assert_eq!(fields[4], encode_fixnum(0));
+    assert_eq!(fields[5], encode_fixnum(0));
+    // init_net_fn: curried 3 applications, result unit.
+    let v = lazy.call_closure_in_ctx(fields[6], encode_fixnum(16), &mut ctx).expect("init_net arg0");
+    let v = lazy.call_closure_in_ctx(v, encode_fixnum(100), &mut ctx).expect("init_net arg1");
+    let v = lazy.call_closure_in_ctx(v, encode_fixnum(5), &mut ctx).expect("init_net arg2");
+    assert_eq!(v, VAL_UNIT);
+    // net_tick_fn: curried 3 applications, result fixnum 10+20+12.
+    let v = lazy.call_closure_in_ctx(fields[7], encode_fixnum(10), &mut ctx).expect("net_tick tic");
+    let v = lazy.call_closure_in_ctx(v, encode_fixnum(20), &mut ctx).expect("net_tick p0");
+    let v = lazy.call_closure_in_ctx(v, encode_fixnum(12), &mut ctx).expect("net_tick p1");
+    assert_eq!((v as i64) >> 1, 42);
 }
