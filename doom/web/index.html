@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>PLAY UPLC DOOM — Live In-Browser UPLC&rarr;WASM JIT (uplcrane)</title>
 <meta name="description" content="Play real DOOM compiled from Untyped Plutus Core (.flat) live in your browser via uplcrane's WASM backend + WebGL. 83 FPS V8, bit-identical to clang -O2. Brought to you by @angerman.">
@@ -21,9 +21,19 @@
     margin: 0; padding: 0; height: 100%; overflow: hidden;
     background: #000; color: #d8d8d8;
     font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-    overscroll-behavior: none; touch-action: none;
+    overscroll-behavior: none; touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
     -webkit-user-select: none; user-select: none;
     -webkit-tap-highlight-color: transparent;
+  }
+  #touch, .joy-zone, #diamond, .dbtn, .shoulder, .pill, .top-btn, #centerPills button,
+  #touch button, button, canvas {
+    touch-action: none; -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  .haptic-sink {
+    position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
+    opacity: 0.001; pointer-events: none; overflow: hidden;
   }
   #wrap { position: fixed; inset: 0; height: 100dvh; width: 100vw; }
   canvas#gl {
@@ -53,7 +63,7 @@
     background: rgba(12,12,12,.72); color: #d8d8d8;
     border: 1px solid #3a3a3a; border-radius: 999px; padding: 5px 10px;
     font: inherit; font-size: 11px; letter-spacing: .04em; cursor: pointer;
-    max-width: calc(100vw - 110px); white-space: nowrap; overflow: hidden;
+    max-width: calc(100vw - 205px); white-space: nowrap; overflow: hidden;
   }
   #hydraPill:hover { border-color: #ffb000; }
   #hydraPill .dot {
@@ -70,10 +80,13 @@
   }
   #hud .txmode { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 2px; }
   #hud .txmode label { margin-right: 0; cursor: pointer; }
+  #hud .hydra-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  #hud .hydra-actions button { flex: 1 1 auto; margin: 2px 0; white-space: nowrap; }
   #hud .roomlink { word-break: break-all; }
   #hud .hidden { display: none; }
   @media (max-width: 480px) {
     #hydraPill { font-size: 10px; padding: 4px 8px; gap: 4px; }
+    #hydraPillTps { display: none; }
   }
   #hud.open { display: block; }
   #hud .k { color: #8a8a8a; }
@@ -95,6 +108,20 @@
   }
   @media (pointer: fine) { #padToggle { display: block; } }
   #padToggle.on { border-color: #ffb000; color: #ffb000; }
+  #sfxToggle, #hptToggle {
+    position: absolute; top: max(10px, env(safe-area-inset-top));
+    z-index: 30; background: rgba(12,12,12,.72); color: #d8d8d8;
+    border: 1px solid #3a3a3a; border-radius: 6px; padding: 6px 8px;
+    font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap;
+  }
+  #hptToggle { right: 114px; }
+  #sfxToggle { right: 184px; }
+  @media (pointer: coarse) {
+    #hptToggle { right: 64px; }
+    #sfxToggle { right: 134px; }
+  }
+  #sfxToggle.on, #hptToggle.on { border-color: #ffb000; color: #ffb000; }
+  #sfxToggle:not(.on), #hptToggle:not(.on) { opacity: .62; }
   #touch {
     --stick: 140px; --knob: 58px; --dbtn: 58px; --diamond: 176px;
     position: absolute; inset: auto 0 0 0; z-index: 20; display: none;
@@ -252,8 +279,10 @@
   <button id="hydraPill" type="button" title="Cardano Preview Hydra L2 — open Hydra panel">
     <span class="dot"></span><span>HYDRA L2 ·</span><span class="st" id="hydraPillState">STANDBY</span><span id="hydraPillTps">· — TPS · — ms</span>
   </button>
-  <button id="hudToggle" type="button" title="Show/hide info">HUD</button>
-  <button id="padToggle" type="button" title="Show/hide touch joypad">PAD</button>
+  <button id="hudToggle" class="top-btn" type="button" title="Show/hide info">HUD</button>
+  <button id="padToggle" class="top-btn" type="button" title="Show/hide touch joypad">PAD</button>
+  <button id="hptToggle" class="top-btn" type="button" aria-pressed="false" title="Haptic feedback on/off">HPT OFF</button>
+  <button id="sfxToggle" class="top-btn" type="button" aria-pressed="false" title="Sound effects on/off">SFX OFF</button>
   <div id="hud">
     <div><span class="k">.flat SHA-256</span><br><span class="v" id="hFlatSha">—</span></div>
     <div><span class="k">UPLC&rarr;WASM compile</span> <span class="v" id="hCompileMs">—</span></div>
@@ -280,19 +309,27 @@
     </div>
     <div class="hydra-sec" id="hydraSection">
       <h3>Hydra L2 Multiplayer &amp; TPS</h3>
-      <div>
-        <button type="button" id="btnHydraJoin">Join 2P Hydra Match</button>
+      <div class="hydra-actions">
+        <button type="button" id="btnHydraSolo">Play Solo (Hydra L2)</button>
+        <button type="button" id="btnHydraJoin">Join 2P Lobby</button>
         <button type="button" id="btnHydraLeave" class="hidden">Leave</button>
-        <input type="text" id="hydraRoom" placeholder="Room code (optional)" autocomplete="off" spellcheck="false" aria-label="Room code (optional)">
+      </div>
+      <div style="margin-top:4px">
+        <input type="text" id="hydraRoom" maxlength="32" placeholder="Room code (optional)" autocomplete="off" spellcheck="false" aria-label="Room code (optional)">
       </div>
       <div id="hydraRoomRow" class="hidden" style="margin-top:4px">
         <span class="k">room link</span>
         <span class="v roomlink" id="hHydraRoomLink"></span>
         <button type="button" id="btnHydraCopy">Copy</button>
+        <button type="button" id="btnHydraShare">Share</button>
       </div>
       <div class="txmode" role="radiogroup" aria-label="Transaction mode">
         <label><input type="radio" name="txMode" value="per_frame" checked> 35 Hz Per-Frame (1 tx/tic)</label>
         <label><input type="radio" name="txMode" value="checkpoint"> 1 Hz Checkpoint</label>
+      </div>
+      <div class="txmode" role="radiogroup" aria-label="Net mode">
+        <label><input type="radio" name="netMode" value="deathmatch" checked> Deathmatch</label>
+        <label><input type="radio" name="netMode" value="coop"> Co-op</label>
       </div>
       <div><span class="k">Status</span> <span class="v" id="hHydraStatus">Standby</span></div>
       <div><span class="k">Session Tx</span> <span class="v" id="hHydraSession">—</span></div>
@@ -332,6 +369,10 @@
       </div>
     </div>
   </div>
+</div>
+<div class="haptic-sink" aria-hidden="true">
+  <input id="haptic-switch" type="checkbox" switch tabindex="-1">
+  <label id="haptic-label" for="haptic-switch"></label>
 </div>
 <script type="module" src="player.js"></script>
 </body>

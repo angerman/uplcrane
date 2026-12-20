@@ -1134,7 +1134,9 @@ fn doom_guest_end_to_end_lowering_gate() {
     let root = lazy.execute_val_in_ctx(&mut ctx).expect("doom entry");
     let (tag, fields) = ctx.raw_constr_fields(root).expect("doom root");
     assert_eq!(tag, 0);
-    assert_eq!(fields.len(), 3);
+    // The DOOM guest exports the key/sound wrappers, so its entry
+    // carries the full optional tail [key_down, key_up, sound_ptr].
+    assert_eq!(fields.len(), 6);
     let _ = VAL_UNIT;
     eprintln!(
         "doom gate: flat {} bytes, parse+lower {:?}, lazy init {:?}, tick/fb smoke next",
@@ -1202,4 +1204,49 @@ fn checkplane_combined_regression() {
     assert_eq!(h.tick(25), -25);
     // memset filled [2021, 2341] with 0xff
     assert!(h.ctx.linear_mem()[2021..2341].iter().all(|&b| b == 0xff));
+}
+
+#[test]
+fn sound_ptr_export_extends_entry_to_six_fields() {
+    // A module exporting doom_guest_sound_ptr (but no key wrappers)
+    // lowers to Constr 0 [init, tick, fb_info, 0, 0, sound_ptr_fn]:
+    // absent optional slots are fixnum 0, present ones are closures.
+    // Modules without any optional export keep the legacy 3-field
+    // shape (asserted by `harness` above).
+    let mut b = Builder::new();
+    let t_tick = b.ty(&[I32], &[I32]);
+    let t_init = b.ty(&[I32, I32], &[]);
+    let t0 = b.ty(&[], &[I32]);
+    let f_tick = b.func(t_tick, &[], &i32c(7));
+    let f_init = b.func(t_init, &[], &[]);
+    let f_fb = b.func(t0, &[], &i32c(65536));
+    let f_gt = b.func(t0, &[], &i32c(7));
+    let f_sound = b.func(t0, &[], &i32c(4242));
+    b.exports.push(("memory".into(), 2, 0));
+    b.exports.push(("doom_guest_init".into(), 0, f_init));
+    b.exports.push(("doom_guest_tick".into(), 0, f_tick));
+    b.exports.push(("doom_guest_fb_ptr".into(), 0, f_fb));
+    b.exports.push(("doom_guest_gametic".into(), 0, f_gt));
+    b.exports.push(("doom_guest_sound_ptr".into(), 0, f_sound));
+    let wasm = b.build();
+
+    let m = parse_module(&wasm).expect("parse");
+    let prog = lower_module(&m, &LowerConfig { mem_bytes: Some(65536) }).expect("lower");
+    let flat = uplcrane::encode_program(&prog);
+    let decoded = uplcrane::decode_program(&flat).expect("decode");
+    let ir = lower_program(&decoded).expect("ir");
+    let mut lazy = JitEngine::new().expect("engine").compile_lazy(
+        ir,
+        JitConfig { track_budget: false, capture_clif: false, opt_level: OptLevel::Speed },
+    ).expect("lazy");
+    let mut ctx = lazy.new_ctx(ExBudget::unlimited());
+    ctx.resize_linear_mem(65536);
+    let root = lazy.execute_val_in_ctx(&mut ctx).expect("entry");
+    let (tag, fields) = ctx.raw_constr_fields(root).expect("root Constr 0");
+    assert_eq!(tag, 0);
+    assert_eq!(fields.len(), 6);
+    assert_eq!(fields[3], encode_fixnum(0));
+    assert_eq!(fields[4], encode_fixnum(0));
+    let out = lazy.call_closure_in_ctx(fields[5], VAL_UNIT, &mut ctx).expect("sound_ptr_fn");
+    assert_eq!((out as i64) >> 1, 4242);
 }

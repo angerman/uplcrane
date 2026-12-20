@@ -45,10 +45,14 @@
 //! Exports: `memory`, `init(wad_ptr, wad_len)`, `tick(tic)`,
 //! `fb_info() -> (fb_ptr, gametic)`, `run_entry() -> i64`,
 //! `arena_reset()`, `arena_watermark() -> i32`, `key_down(code)`,
-//! `key_up(code)`, `key_mask() -> i32`, `last_error() -> i32`.
+//! `key_up(code)`, `key_mask() -> i32`, `last_error() -> i32`,
+//! `sound_ptr() -> i32`.
 //! `init` evaluates the entry, expects `Constr 0 [init, tick, fb_info,
-//! key_down?, key_up?]` (extra fields optional), saves the arena watermark,
-//! then calls `init(Constr 0 [wad_ptr, wad_len])`.
+//! key_down?, key_up?, sound_ptr?]` (extra fields optional), saves the
+//! arena watermark, then calls `init(Constr 0 [wad_ptr, wad_len])`.
+//! `sound_ptr()` applies the optional field-5 closure to unit and
+//! returns its fixnum payload (a guest linear-memory offset); entries
+//! without that field (or with it 0) return 0 without trapping.
 
 use std::collections::HashMap;
 
@@ -2705,6 +2709,7 @@ const FB_G: u32 = 7;
 const KEYDOWN_G: u32 = 8;
 const KEYUP_G: u32 = 9;
 const KEYMASK_G: u32 = 10;
+const SOUND_G: u32 = 11;
 
 fn memarg(align: u32) -> wasm_encoder::MemArg {
     wasm_encoder::MemArg {
@@ -10960,7 +10965,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         func_sec.function(match b.arity() { 1 => TY_DELAY, 2 => TY_CLOSURE, _ => unreachable!() });
     }
     // exports: run_entry, init, tick, fb_info, arena_reset, arena_watermark,
-    // key_down, key_up, key_mask, last_error
+    // key_down, key_up, key_mask, last_error, sound_ptr
     let export_tys: Vec<u32> = vec![
         tys.unit_i64,
         tys.init_ty,
@@ -10970,6 +10975,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         ty_i32_unit,
         tys.i32_ret,
         tys.i32_ret,
+        ty_i32_unit,
         ty_i32_unit,
         ty_i32_unit,
     ];
@@ -11011,6 +11017,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         0,                 // KEYDOWN_G
         0,                 // KEYUP_G
         0,                 // KEYMASK_G
+        0,                 // SOUND_G
     ];
     for v in &gvals {
         glob_sec.global(
@@ -11037,6 +11044,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
         "key_up",
         "key_mask",
         "last_error",
+        "sound_ptr",
     ];
     for (i, n) in exp_names.iter().enumerate() {
         exp_sec.export(n, ExportKind::Func, exp_idx(i as u32));
@@ -11171,6 +11179,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
     code_sec.function(&export_key(helpers.apply_slow, false).finish());
     code_sec.function(&export_key_mask().finish());
     code_sec.function(&export_last_error().finish());
+    code_sec.function(&export_sound_ptr(helpers.apply_slow).finish());
 
     // ---- data ----
     let mut data_sec = wasm_encoder::DataSection::new();
@@ -11308,6 +11317,13 @@ fn export_init(
     f.if_(BlockType::Empty);
     h_load64(&mut f, obj, 56);
     f.global_set(KEYUP_G);
+    f.end();
+    f.local_get(flen);
+    f.i64_const(5);
+    f.i64_gt_s();
+    f.if_(BlockType::Empty);
+    h_load64(&mut f, obj, 64);
+    f.global_set(SOUND_G);
     f.end();
     // The retained roots are now installed. init's result is ignored,
     // and guest stores cannot retain runtime heap pointers.
@@ -11496,6 +11512,36 @@ fn export_key_mask() -> FB {
     let mut f = FB::new([]);
     f.global_get(KEYMASK_G);
     f.i32_wrap_i64();
+    f
+}
+
+fn export_sound_ptr(apply_slow_idx: u32) -> FB {
+    // () -> i32 ; i64 temps 0..3. Entries without a field-5 sound
+    // closure (legacy 3-field flats, or an explicit 0 slot) return 0
+    // rather than trapping, so older guests keep working unchanged.
+    let mut f = FB::new(vec![(4, ValType::I64)]);
+    let fv = 0u32;
+    let res = 1u32;
+    let arg = 2u32;
+    f.global_get(SOUND_G);
+    f.local_set(fv);
+    f.local_get(fv);
+    f.i64_const(0);
+    f.i64_eq();
+    f.if_(BlockType::Result(ValType::I32));
+    f.i32_const(0);
+    f.else_();
+    f.i64_const(VAL_UNIT as i64);
+    f.local_set(arg);
+    exp_apply(&mut f, fv, arg, apply_slow_idx);
+    f.local_set(res);
+    f.global_get(WATERMARK_G);
+    f.global_set(BUMP_G);
+    f.local_get(res);
+    f.i64_const(1);
+    f.i64_shr_s();
+    f.i32_wrap_i64();
+    f.end();
     f
 }
 

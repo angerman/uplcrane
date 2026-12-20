@@ -16,6 +16,39 @@ function setStatus(msg) {
 }
 window.addEventListener('error', (e) => setStatus('error: ' + (e.message || e.error)));
 
+// ---------------- Anti-zoom guards (iOS Safari / Android) ----------------
+// Gameplay surfaces are Pointer-Events driven, so preventing the touch
+// default there blocks double-tap/pinch zoom without breaking controls.
+// Top-bar buttons keep their click handlers: `touch-action: none` on the
+// buttons plus the rapid-tap guard below stops zoom while single taps
+// (and their synthetic clicks) stay reliable.
+for (const evName of ['gesturestart', 'gesturechange', 'gestureend']) {
+  document.addEventListener(evName, (e) => e.preventDefault(), { passive: false });
+}
+document.addEventListener('dblclick', (e) => e.preventDefault(), { passive: false });
+document.addEventListener('wheel', (e) => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
+document.addEventListener('touchmove', (e) => {
+  if (e.touches && e.touches.length > 1) e.preventDefault();
+}, { passive: false });
+function inGameSurface(t) {
+  if (!t || !t.closest) return false;
+  return !!t.closest('#touch') || !!t.closest('canvas');
+}
+document.addEventListener('touchstart', (e) => {
+  if (inGameSurface(e.target)) e.preventDefault();
+}, { passive: false });
+let lastTouchEndMs = 0;
+document.addEventListener('touchend', (e) => {
+  const t = e.target;
+  if (t && t.closest && t.closest('#haptic-sink')) return;
+  const now = Date.now();
+  const rapid = now - lastTouchEndMs < 350;
+  lastTouchEndMs = now;
+  if (inGameSurface(t)) { e.preventDefault(); return; }
+  const form = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
+  if (rapid && !form) e.preventDefault();
+}, { passive: false });
+
 async function sha256hex(buf) {
   const digest = await crypto.subtle.digest('SHA-256', buf);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -279,6 +312,257 @@ addEventListener('pointerup', (e) => {
   if (mouseFire && e.pointerType === 'mouse') { mouseFire = false; releaseKey('mouse', 157); }
 });
 
+// ---------------- Haptics + WebAudio SFX ----------------
+// PCM format verified in PureDOOM.h: SAMPLECOUNT=512 stereo frames,
+// SAMPLERATE=11025, BUFMUL=4 -> 1024 interleaved Int16 (L,R,...) = 2048
+// bytes per buffer (~46.4 ms). doom_get_sound_buffer() mixes one buffer
+// via I_UpdateSound() and returns mixbuffer; the guest export wraps it
+// as sound_ptr().
+const SFX_FRAMES = 512;
+const SFX_RATE = 11025;
+const SFX_SAMPLES = SFX_FRAMES * 2; // interleaved Int16 count
+const HAPTIC_PROFILES = {
+  tap: { vibrate: 10, strong: 0.15, weak: 0.30, duration: 30 },
+  rim: { vibrate: 8, strong: 0.10, weak: 0.20, duration: 25 },
+  fire: { vibrate: 24, strong: 0.50, weak: 0.30, duration: 50 },
+  boom: { vibrate: 32, strong: 0.90, weak: 0.50, duration: 80 },
+};
+const isIOSDevice = (() => {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  // iPadOS Safari masquerades as macOS; desktop Chrome on a touchscreen
+  // Mac must not be mistaken for it, or it would lose navigator.vibrate.
+  return /Macintosh/.test(ua) && /Safari/.test(ua) && !/Chrome|Chromium|Edg\//.test(ua)
+    && (navigator.maxTouchPoints || 0) > 1;
+})();
+const hapticLabel = $('haptic-label');
+let hapticsEnabled = false;
+try {
+  const saved = localStorage.getItem('doom-haptics');
+  hapticsEnabled = saved !== null
+    ? saved === '1'
+    : (matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window);
+} catch (_) { /* storage unavailable: coarse-pointer default stands */ }
+const hapticState = { counts: { tap: 0, rim: 0, fire: 0, boom: 0 }, lastKind: '', lastAt: 0, iosClicks: 0 };
+let lastIosHapticMs = 0;
+let lastBoomMs = 0;
+
+function triggerHaptic(kind, opts) {
+  if (!hapticsEnabled) return false;
+  const prof = HAPTIC_PROFILES[kind];
+  if (!prof) return false;
+  const now = Date.now();
+  const fromGesture = !opts || opts.fromGesture !== false;
+  let fired = false;
+  if (isIOSDevice && hapticLabel && fromGesture) {
+    if (now - lastIosHapticMs >= 35) {
+      lastIosHapticMs = now;
+      try {
+        hapticLabel.click();
+        hapticState.iosClicks++;
+        fired = true;
+        const sw = $('haptic-switch');
+        if (sw && document.activeElement === sw) sw.blur();
+      } catch (_) { /* quiet */ }
+    }
+  } else if (!isIOSDevice) {
+    try {
+      // Chrome logs (and drops) vibrate calls before any tap; real button
+      // presses always carry activation, so skip quietly until then.
+      const ua = navigator.userActivation;
+      const activated = !ua || ua.hasBeenActive || ua.isActive;
+      if (activated && typeof navigator.vibrate === 'function') { navigator.vibrate(prof.vibrate); fired = true; }
+    } catch (_) { /* quiet */ }
+  }
+  try {
+    const pads = typeof navigator.getGamepads === 'function' ? navigator.getGamepads() : null;
+    if (pads) {
+      for (const gp of pads) {
+        const act = gp && gp.vibrationActuator;
+        if (act && typeof act.playEffect === 'function') {
+          const p = act.playEffect('dual-rumble', {
+            strongMagnitude: prof.strong, weakMagnitude: prof.weak, duration: prof.duration,
+          });
+          if (p && typeof p.catch === 'function') p.catch(() => { /* quiet */ });
+          fired = true;
+        }
+      }
+    }
+  } catch (_) { /* quiet */ }
+  if (fired) {
+    hapticState.counts[kind]++;
+    hapticState.lastKind = kind;
+    hapticState.lastAt = now;
+  }
+  return fired;
+}
+// Subtle repeat pulse while a joypad FIRE source holds the fire key.
+let firePulseTimer = 0;
+function padFireHeld() {
+  const srcs = keySources.get(157);
+  if (!srcs) return false;
+  for (const s of srcs) if (s.startsWith('diamond:') || s.startsWith('btn:btnFire')) return true;
+  return false;
+}
+function startFirePulse() {
+  if (firePulseTimer) return;
+  firePulseTimer = setInterval(() => {
+    if (!padFireHeld()) { clearInterval(firePulseTimer); firePulseTimer = 0; return; }
+    triggerHaptic('fire', { fromGesture: true });
+  }, 180);
+}
+function maybeBoomHaptic(peakAbs) {
+  if (!(peakAbs > 0.55)) return;
+  const now = Date.now();
+  if (now - lastBoomMs < 140) return;
+  lastBoomMs = now;
+  triggerHaptic('boom', { fromGesture: false });
+}
+
+// SFX engine: OFF by default. The AudioContext is only created/resumed
+// inside the SFX toggle's click gesture (iOS Safari unlock requirement).
+let sfxEnabled = false;
+let audioCtx = null;
+let masterGain = null;
+let nextAudioTime = 0;
+let sfxScheduled = 0;
+let sfxPeak = 0;
+const sfxBtn = $('sfxToggle');
+
+function sfxAvailable() {
+  return !!guest && typeof guest.sound_ptr === 'function';
+}
+function renderSfxBtn() {
+  if (!sfxBtn) return;
+  sfxBtn.setAttribute('aria-pressed', String(sfxEnabled));
+  sfxBtn.textContent = sfxEnabled ? 'SFX ON' : 'SFX OFF';
+  sfxBtn.classList.toggle('on', sfxEnabled);
+}
+function pumpAudio() {
+  if (!sfxEnabled || !audioCtx || audioCtx.state !== 'running') return;
+  if (!sfxAvailable()) return;
+  try {
+    let lead = nextAudioTime - audioCtx.currentTime;
+    if (lead < 0) {
+      nextAudioTime = audioCtx.currentTime + 0.03;
+      lead = nextAudioTime - audioCtx.currentTime;
+    }
+    let made = 0;
+    while (nextAudioTime - audioCtx.currentTime < 0.11 && made < 2) {
+      let ptr = 0;
+      try { ptr = guest.sound_ptr() >>> 0; } catch (_) { break; }
+      if (!ptr) break;
+      const pcm = new Int16Array(guest.memory.buffer, ptr, SFX_SAMPLES);
+      const buf = audioCtx.createBuffer(2, SFX_FRAMES, SFX_RATE);
+      const chL = buf.getChannelData(0);
+      const chR = buf.getChannelData(1);
+      let peak = 0;
+      for (let i = 0; i < SFX_FRAMES; i++) {
+        const l = pcm[2 * i];
+        const r = pcm[2 * i + 1];
+        chL[i] = l / 32768;
+        chR[i] = r / 32768;
+        const al = l < 0 ? -l : l;
+        const ar = r < 0 ? -r : r;
+        if (al > peak) peak = al;
+        if (ar > peak) peak = ar;
+      }
+      sfxPeak = peak / 32768;
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(masterGain);
+      src.start(nextAudioTime);
+      nextAudioTime += buf.duration;
+      sfxScheduled++;
+      made++;
+      maybeBoomHaptic(sfxPeak);
+    }
+  } catch (_) { /* audio must never break the game loop */ }
+}
+function setSfxEnabled(on) {
+  // Synchronous create/resume here keeps this inside the tap gesture.
+  if (on) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { sfxEnabled = false; renderSfxBtn(); return; }
+    try {
+      if (!audioCtx) {
+        audioCtx = new AC();
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.85;
+        masterGain.connect(audioCtx.destination);
+      }
+      if (masterGain) masterGain.gain.setTargetAtTime(0.85, audioCtx.currentTime, 0.02);
+      sfxEnabled = true;
+      nextAudioTime = audioCtx.currentTime + 0.04;
+      const p = audioCtx.resume();
+      if (p && typeof p.catch === 'function') p.catch(() => { /* stays pending until next gesture */ });
+    } catch (_) {
+      sfxEnabled = false;
+    }
+  } else {
+    sfxEnabled = false;
+    try {
+      if (audioCtx && masterGain) {
+        masterGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.02);
+        const p = audioCtx.suspend();
+        if (p && typeof p.catch === 'function') p.catch(() => { /* quiet */ });
+      }
+    } catch (_) { /* quiet */ }
+  }
+  renderSfxBtn();
+}
+if (sfxBtn) sfxBtn.addEventListener('click', () => setSfxEnabled(!sfxEnabled));
+document.addEventListener('visibilitychange', () => {
+  try {
+    if (!audioCtx) return;
+    if (document.hidden) {
+      if (masterGain) masterGain.gain.setValueAtTime(0, audioCtx.currentTime);
+      const p = audioCtx.suspend();
+      if (p && typeof p.catch === 'function') p.catch(() => { /* quiet */ });
+    } else if (sfxEnabled) {
+      if (masterGain) masterGain.gain.setTargetAtTime(0.85, audioCtx.currentTime, 0.02);
+      nextAudioTime = audioCtx.currentTime + 0.04;
+      const p = audioCtx.resume();
+      if (p && typeof p.catch === 'function') p.catch(() => { /* quiet */ });
+    }
+  } catch (_) { /* quiet */ }
+});
+window.__sfx = {
+  enabled: () => sfxEnabled,
+  available: () => sfxAvailable(),
+  ctxState: () => (audioCtx ? audioCtx.state : null),
+  scheduled: () => sfxScheduled,
+  peak: () => sfxPeak,
+  pump: () => pumpAudio(),
+};
+
+// HPT toggle button.
+const hptBtn = $('hptToggle');
+function renderHptBtn() {
+  if (!hptBtn) return;
+  hptBtn.setAttribute('aria-pressed', String(hapticsEnabled));
+  hptBtn.textContent = hapticsEnabled ? 'HPT ON' : 'HPT OFF';
+  hptBtn.classList.toggle('on', hapticsEnabled);
+}
+if (hptBtn) {
+  hptBtn.addEventListener('click', () => {
+    hapticsEnabled = !hapticsEnabled;
+    try { localStorage.setItem('doom-haptics', hapticsEnabled ? '1' : '0'); } catch (_) { /* quiet */ }
+    renderHptBtn();
+    if (hapticsEnabled) triggerHaptic('tap', { fromGesture: true });
+  });
+}
+renderSfxBtn();
+renderHptBtn();
+window.__haptic = {
+  enabled: () => hapticsEnabled,
+  trigger: (kind) => triggerHaptic(kind, { fromGesture: true }),
+  counts: () => ({ ...hapticState.counts }),
+  lastKind: () => hapticState.lastKind,
+  iosClicks: () => hapticState.iosClicks,
+  isIOS: () => isIOSDevice,
+};
+
 // ---------------- Touch joypad ----------------
 const touchEl = $('touch');
 const padToggleEl = $('padToggle');
@@ -321,6 +605,12 @@ function bindPadButton(btn, code, onTap) {
     activePointers.add(e.pointerId);
     btn.classList.add('active');
     pressKey(src(e.pointerId), code);
+    if (btn.id === 'btnFire') {
+      triggerHaptic('fire', { fromGesture: true });
+      startFirePulse();
+    } else {
+      triggerHaptic('tap', { fromGesture: true });
+    }
     if (onTap) onTap();
   });
   const up = (e) => {
@@ -363,6 +653,12 @@ function diamondHit(x, y) {
 }
 function diamondPress(pointerId, btn) {
   if (!btn) return;
+  if (btn.id === 'btnFire') {
+    triggerHaptic('fire', { fromGesture: true });
+    startFirePulse();
+  } else {
+    triggerHaptic('tap', { fromGesture: true });
+  }
   let code = Number(btn.dataset.code);
   if (btn.id === 'btnWpn') {
     wpnSlot = (wpnSlot % 7) + 1;
@@ -409,6 +705,7 @@ const stickBase = $('stickBase');
 const stickKnob = $('stickKnob');
 const STICK_SRC = 'stick';
 let stickPointer = null;
+let stickWasRim = false;
 function stickUpdate(clientX, clientY) {
   const r = stickBase.getBoundingClientRect();
   const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
@@ -419,7 +716,10 @@ function stickUpdate(clientX, clientY) {
   const ux = len > 0 ? dx / len : 0, uy = len > 0 ? dy / len : 0;
   const kx = ux * cl, ky = uy * cl;
   stickKnob.style.transform = 'translate(calc(-50% + ' + kx.toFixed(1) + 'px), calc(-50% + ' + ky.toFixed(1) + 'px))';
-  stickBase.classList.toggle('rim', len / travel > 0.85);
+  const atRim = len / travel > 0.85;
+  if (atRim && !stickWasRim) triggerHaptic('rim', { fromGesture: true });
+  stickWasRim = atRim;
+  stickBase.classList.toggle('rim', atRim);
   const DEAD = 0.18;
   const nx = dx / travel, ny = dy / travel;
   const set = (code, on) => { if (on) pressKey(STICK_SRC, code); else releaseKey(STICK_SRC, code); };
@@ -432,6 +732,7 @@ function stickUpdate(clientX, clientY) {
 }
 function resetStick() {
   stickPointer = null;
+  stickWasRim = false;
   releaseAllSourceKeys(STICK_SRC);
   stickTurn.left = false;
   stickTurn.right = false;
@@ -442,6 +743,7 @@ stickZone.addEventListener('pointerdown', (e) => {
   if (stickPointer !== null) return;
   e.preventDefault();
   stickPointer = e.pointerId;
+  triggerHaptic('tap', { fromGesture: true });
   try { stickZone.setPointerCapture(e.pointerId); } catch (_) { /* track via move on zone anyway */ }
   stickUpdate(e.clientX, e.clientY);
 });
@@ -569,6 +871,7 @@ const HYDRA_STATS_URL = (isLocalHost && pageParams.get('stats')) || '/api/hydra/
 
 const H = {
   ws: null, intent: false, matched: false, player: null, room: '', roomLink: '',
+  solo: false, netMode: 'deathmatch', peerConnected: null,
   txMode: 'per_frame', headOpen: null, stats: null, statsOk: false, statsLast: 0,
   snap: null, snapMs: null, lastTx: null, confirmed: null, peer: null,
   hash: '0'.repeat(64), hashPending: false, lastGametic: 0, lastSendTs: 0,
@@ -580,7 +883,7 @@ window.__hydra = H;
 
 const hydraEls = {};
 for (const id of ['hydraPill', 'hydraPillState', 'hydraPillTps', 'hydraRoom', 'hydraRoomRow',
-  'hHydraRoomLink', 'btnHydraJoin', 'btnHydraLeave', 'btnHydraCopy', 'hHydraStatus',
+  'hHydraRoomLink', 'btnHydraSolo', 'btnHydraJoin', 'btnHydraLeave', 'btnHydraCopy', 'btnHydraShare', 'hHydraStatus',
   'hHydraHead', 'hHydraTps', 'hHydraPeak', 'hHydraConfirmed', 'hHydraSnap', 'hHydraPeer', 'hHydraSession']) {
   hydraEls[id] = $(id);
 }
@@ -597,8 +900,8 @@ function fmtNum(v) {
   return Number.isInteger(n) ? String(n) : n.toFixed(1);
 }
 function sanitizeRoom(v) {
-  const s = String(v || '').trim().slice(0, 64);
-  return /^[A-Za-z0-9_-]+$/.test(s) ? s : '';
+  const s = String(v || '').trim();
+  return /^[A-Za-z0-9_-]{1,32}$/.test(s) ? s.toLowerCase() : '';
 }
 function setHydraText(id, txt) {
   const el = hydraEls[id];
@@ -612,8 +915,10 @@ function renderPill() {
   const pill = hydraEls.hydraPill;
   if (!pill) return;
   const fresh = H.stats && (Date.now() - H.statsLast < 6000);
-  pill.classList.toggle('live', !!fresh);
-  setHydraText('hydraPillState', fresh ? 'LIVE' : 'STANDBY');
+  const connected = !!(H.matched || (H.intent && H.ws));
+  pill.classList.toggle('live', !!fresh || connected);
+  const label = H.solo && connected ? 'SOLO' : (connected || fresh ? 'LIVE' : 'STANDBY');
+  setHydraText('hydraPillState', label);
   const tps = fresh ? fmtNum(H.stats.live_tps_1s) : '—';
   const ms = fresh ? fmtNum(H.snapMs !== null && H.snapMs !== undefined ? H.snapMs : H.stats.median_snapshot_ms) : '—';
   setHydraText('hydraPillTps', '· ' + tps + ' TPS · ' + ms + ' ms');
@@ -652,7 +957,9 @@ function renderSnap() {
 }
 function renderPeer() {
   let txt = '—';
-  if (H.peer) {
+  if (H.solo) {
+    txt = 'Solo L2 · local tic ' + H.lastGametic + ' · ' + shortId(H.hash);
+  } else if (H.peer) {
     txt = 'P' + ((H.peer.player ?? 1) + 1) + ' tic ' + fmtNum(H.peer.gametic) +
       ' · ' + shortId(H.peer.mem_hash) + ' · local tic ' + H.lastGametic + ' · ' + shortId(H.hash);
   } else if (H.lastGametic) {
@@ -678,8 +985,9 @@ function loadCardanoTx() {
 const signQ = { running: false, queued: null };
 function renderSession() {
   let txt = '—';
+  const pre = H.solo ? 'Solo L2 · ' : '';
   if (H.session) {
-    txt = 'Browser-Signed (Ed25519) · ' + shortId(H.session.addrHex) + ' · ' + shortId(H.session.utxoHash);
+    txt = pre + 'Browser-Signed (Ed25519) · ' + shortId(H.session.addrHex) + ' · ' + shortId(H.session.utxoHash);
   } else if (H.sessionDeclined) {
     txt = 'declined — tic fallback';
   } else if (H.sessionKey) {
@@ -799,7 +1107,9 @@ async function sweepSession() {
 function renderRoomLink() {
   const row = hydraEls.hydraRoomRow;
   if (!row) return;
-  if (H.room) {
+  if (H.solo) {
+    row.classList.add('hidden');
+  } else if (H.room) {
     H.roomLink = location.origin + location.pathname + '?room=' + encodeURIComponent(H.room);
     setHydraText('hHydraRoomLink', H.roomLink);
     row.classList.remove('hidden');
@@ -810,6 +1120,7 @@ function renderRoomLink() {
 function setHydraStatus(txt) { setHydraText('hHydraStatus', txt); }
 function updateJoinLeave(busy) {
   if (hydraEls.btnHydraJoin) hydraEls.btnHydraJoin.classList.toggle('hidden', !!busy);
+  if (hydraEls.btnHydraSolo) hydraEls.btnHydraSolo.classList.toggle('hidden', !!busy);
   if (hydraEls.btnHydraLeave) hydraEls.btnHydraLeave.classList.toggle('hidden', !busy);
 }
 
@@ -840,11 +1151,22 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function wsEndpoint() {
-  const room = sanitizeRoom(roomInputVal()) || sanitizeRoom(H.room);
+  const solo = !!H.solo;
+  const room = solo ? '' : (sanitizeRoom(roomInputVal()) || sanitizeRoom(H.room));
+  const netMode = H.netMode === 'coop' ? 'coop' : 'deathmatch';
   let url = HYDRA_WS_URL + (HYDRA_WS_URL.includes('?') ? '&' : '?') +
-    'tx_mode=' + encodeURIComponent(H.txMode);
-  if (room) url += '&room=' + encodeURIComponent(room);
+    'tx_mode=' + encodeURIComponent(H.txMode) + '&net_mode=' + encodeURIComponent(netMode);
+  if (solo) url += '&mode=solo';
+  else if (room) url += '&room=' + encodeURIComponent(room);
   return url;
+}
+function syncNetRadios(mode) {
+  document.querySelectorAll('input[name="netMode"]').forEach((r) => { r.checked = r.value === mode; });
+}
+function applyNetMode(mode) {
+  if (mode !== 'coop' && mode !== 'deathmatch') return;
+  H.netMode = mode;
+  syncNetRadios(mode);
 }
 function syncTxRadios(mode) {
   document.querySelectorAll('input[name="txMode"]').forEach((r) => { r.checked = r.value === mode; });
@@ -877,11 +1199,13 @@ function startPing() {
 function stopPing() {
   if (H.pingTimer) { clearInterval(H.pingTimer); H.pingTimer = 0; }
 }
-function connectHydra(resetRetries) {
+function connectHydra(resetRetries, opts) {
   if (resetRetries) H.retries = 0;
+  if (opts && opts.solo !== undefined) H.solo = !!opts.solo;
   if (H.ws && H.ws.readyState <= 1) return;
   H.intent = true;
   updateJoinLeave(true);
+  renderPill();
   setHydraStatus(H.matched ? 'Matched P' + ((H.player ?? 0) + 1) : 'Connecting…');
   let ws;
   try {
@@ -908,8 +1232,11 @@ function connectHydra(resetRetries) {
       setHydraStatus('Reconnecting…');
       scheduleReconnect();
     } else {
+      H.solo = false;
+      H.peerConnected = null;
       setHydraStatus('Standby');
       updateJoinLeave(false);
+      renderPill();
     }
   };
 }
@@ -923,11 +1250,17 @@ async function leaveHydra() {
   H.ws = null;
   if (ws) { try { ws.onclose = null; ws.close(); } catch (_) { /* quiet */ } }
   H.matched = false;
+  H.solo = false;
+  H.peerConnected = null;
   H.peer = null;
+  H.room = '';
+  H.roomLink = '';
   resetSessionState();
   setHydraStatus('Standby');
   updateJoinLeave(false);
   renderPeer();
+  renderRoomLink();
+  renderPill();
 }
 addEventListener('pagehide', () => { sweepSession().catch(() => { /* quiet */ }); });
 function onHydraMessage(data) {
@@ -938,20 +1271,36 @@ function onHydraMessage(data) {
     case 'queued':
       if (m.room) H.room = String(m.room);
       if (m.player !== undefined) H.player = m.player;
+      if (m.solo !== undefined) H.solo = !!m.solo;
+      if (m.net_mode) applyNetMode(m.net_mode);
       if (m.tx_mode) applyTxMode(m.tx_mode, false);
-      setHydraStatus('Queued');
+      setHydraStatus(H.solo ? 'Solo L2 · connecting…' : 'Waiting for P2 — copy room link below (or Leave & Play Solo)');
       renderRoomLink();
+      renderPill();
       break;
     case 'matched':
       H.matched = true;
       if (m.room) H.room = String(m.room);
       if (m.player !== undefined) H.player = m.player;
+      if (m.solo !== undefined) H.solo = !!m.solo;
+      if (m.peer_connected !== undefined) H.peerConnected = !!m.peer_connected;
       if (m.head_open !== undefined) H.headOpen = !!m.head_open;
+      if (m.net_mode) applyNetMode(m.net_mode);
       if (m.tx_mode) applyTxMode(m.tx_mode, false);
-      setHydraStatus('Matched P' + ((H.player ?? 0) + 1));
+      if (H.solo) setHydraStatus('Solo L2 · matched');
+      else if (H.peerConnected === false) setHydraStatus('Matched P' + ((H.player ?? 0) + 1) + ' · Waiting for P2 — copy room link below (or Leave & Play Solo)');
+      else setHydraStatus('Matched P' + ((H.player ?? 0) + 1));
       renderRoomLink();
       renderHead();
+      renderPeer();
+      renderPill();
       if (H.headOpen === true) ensureSessionRegistered().catch(() => { /* fallback */ });
+      break;
+    case 'peer_connected':
+    case 'match_ready':
+      H.peerConnected = true;
+      if (!H.solo && H.matched) setHydraStatus('Matched P' + ((H.player ?? 0) + 1));
+      renderPill();
       break;
     case 'session_funded': {
       const uh = String(m.utxo_hash || '');
@@ -965,7 +1314,7 @@ function onHydraMessage(data) {
         };
         H.sessionDeclined = false;
         renderSession();
-        setHydraStatus('Browser-Signed (Ed25519) · ' + shortId(H.session.addrHex));
+        setHydraStatus((H.solo ? 'Solo L2 · ' : '') + 'Browser-Signed (Ed25519) · ' + shortId(H.session.addrHex));
       }
       break;
     }
@@ -1113,23 +1462,45 @@ function hydraSendTic(gametic) {
 }
 function doTick() {
   guest.tick(++tic);
+  pumpAudio();
   hydraSendTic(tic);
 }
 
-// Hydra wiring: connect on demand only, never auto-join merely for stats.
-if (hydraEls.hydraRoom && pageParams.get('room')) {
-  hydraEls.hydraRoom.value = sanitizeRoom(pageParams.get('room'));
+// Hydra wiring: auto-join only from an explicit ?solo=1 / ?room=CODE invite;
+// a casual load (neither param) stays in standby with no WebSocket.
+const initRoom = sanitizeRoom(pageParams.get('room'));
+if (hydraEls.hydraRoom && initRoom) {
+  hydraEls.hydraRoom.value = initRoom;
 }
-if (hydraEls.btnHydraJoin) hydraEls.btnHydraJoin.addEventListener('click', () => connectHydra(true));
+if (hydraEls.btnHydraSolo) hydraEls.btnHydraSolo.addEventListener('click', () => connectHydra(true, { solo: true }));
+if (hydraEls.btnHydraJoin) hydraEls.btnHydraJoin.addEventListener('click', () => connectHydra(true, { solo: false }));
 if (hydraEls.btnHydraLeave) hydraEls.btnHydraLeave.addEventListener('click', leaveHydra);
 if (hydraEls.hydraRoom) {
   hydraEls.hydraRoom.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') connectHydra(true);
+    if (e.key === 'Enter') connectHydra(true, { solo: false });
   });
 }
 document.querySelectorAll('input[name="txMode"]').forEach((r) => {
   r.addEventListener('change', () => { if (r.checked) applyTxMode(r.value, true); });
 });
+document.querySelectorAll('input[name="netMode"]').forEach((r) => {
+  r.addEventListener('change', () => { if (r.checked) applyNetMode(r.value); });
+});
+if (hydraEls.btnHydraShare) {
+  hydraEls.btnHydraShare.addEventListener('click', async () => {
+    const btn = hydraEls.btnHydraShare;
+    try {
+      if (navigator.share) { await navigator.share({ title: 'DOOM Hydra L2', url: H.roomLink }); return; }
+      throw new Error('no share');
+    } catch (_) {
+      try {
+        await navigator.clipboard.writeText(H.roomLink);
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Share'; }, 1400);
+      } catch (_) { /* link text remains selectable */ }
+    }
+  });
+}
 if (hydraEls.btnHydraCopy) {
   hydraEls.btnHydraCopy.addEventListener('click', async () => {
     const btn = hydraEls.btnHydraCopy;
@@ -1146,10 +1517,14 @@ if (hydraEls.hydraPill) {
     const sec = $('hydraSection');
     if (sec) sec.scrollIntoView({ block: 'nearest' });
     const join = hydraEls.btnHydraJoin;
-    if (join) { try { join.focus({ preventScroll: true }); } catch (_) { join.focus(); } }
+    const target = (join && !join.classList.contains('hidden')) ? join
+      : (hydraEls.btnHydraSolo && !hydraEls.btnHydraSolo.classList.contains('hidden') ? hydraEls.btnHydraSolo : hydraEls.btnHydraLeave);
+    if (target) { try { target.focus({ preventScroll: true }); } catch (_) { target.focus(); } }
   });
 }
 pollStats();
+if (pageParams.get('solo') === '1') connectHydra(true, { solo: true });
+else if (initRoom) connectHydra(true, { solo: false });
 
 // ---------------- Main loop ----------------
 

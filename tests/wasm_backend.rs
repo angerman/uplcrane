@@ -36,6 +36,7 @@ fn emits_valid_module_with_guest_exports() {
         "key_up",
         "key_mask",
         "last_error",
+        "sound_ptr",
     ] {
         assert!(
             contains(&wasm, export.as_bytes()),
@@ -438,6 +439,78 @@ fn bool_first_byte_string_builtins_decode_bool_args() {
         },
         19559,
     );
+}
+
+/// Entry `Constr 0` with `n_fields` slots: the first three are unit
+/// closures (init/tick/fb_info), slots 3/4 are 0 (absent key roots),
+/// slot 5 (when present) is a closure returning fixnum 12345.
+fn entry_module(n_fields: usize) -> IrModule {
+    let unit_closure = || IrExpr::MakeClosure { func_id: 1, captures: vec![] };
+    let mut fields: Vec<IrExpr> = vec![unit_closure(), unit_closure(), unit_closure()];
+    if n_fields > 3 {
+        fields.push(IrExpr::Fixnum(0));
+        fields.push(IrExpr::Fixnum(0));
+    }
+    if n_fields > 5 {
+        fields.push(IrExpr::MakeClosure { func_id: 2, captures: vec![] });
+    }
+    IrModule {
+        entry: 0,
+        constants: vec![],
+        functions: vec![
+            ir_func(
+                0,
+                FuncKind::Entry,
+                0,
+                0,
+                IrExpr::Constr { tag: 0, fields },
+            ),
+            ir_func(1, FuncKind::Closure, 0, 1, IrExpr::Unit),
+            ir_func(2, FuncKind::Closure, 0, 1, IrExpr::Fixnum(12345)),
+        ],
+    }
+}
+
+fn assert_node_sound(ir: IrModule, expected: i64) {
+    let wasm = uplcrane::compile_ir_to_wasm(&ir).expect("compile sound module");
+    let script = r#"
+const fs = require('node:fs');
+const bytes = fs.readFileSync(0);
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+const ex = instance.exports;
+if (typeof ex.sound_ptr !== 'function') throw new Error('missing sound_ptr export');
+ex.init(0, 0);
+const actual = ex.sound_ptr();
+const expected = Number(process.argv[1]);
+if (actual !== expected || ex.last_error() !== 0) {
+  throw new Error(`sound_ptr=${actual} expected=${expected} error=${ex.last_error()}`);
+}
+"#;
+    let mut child = Command::new("node")
+        .args(["-e", script, "--", &expected.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node is required for wasm-backend execution regressions");
+    child.stdin.take().unwrap().write_all(&wasm).expect("write module to Node");
+    let output = child.wait_with_output().expect("collect Node output");
+    assert!(
+        output.status.success(),
+        "Node sound regression failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn sound_ptr_returns_zero_for_legacy_three_field_entry() {
+    // Older `.flat` guests have no field 5: sound_ptr() must be 0, never a trap.
+    assert_node_sound(entry_module(3), 0);
+}
+
+#[test]
+fn sound_ptr_returns_field5_closure_result() {
+    assert_node_sound(entry_module(6), 12345);
 }
 
 #[test]
