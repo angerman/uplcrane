@@ -31,11 +31,41 @@ pub const REF_FB_SHA256: &str =
 pub const REF_FB_BLAKE2B256: &str =
     "8770d0ca863ad59b957211786fa6a3ac1f39f34dd641c6374d7d04d06d69184a";
 
+/// PureDOOM `doom_key_t` values accepted by [`Host::key_down`] /
+/// [`Host::key_up`] (mirrors `doom/third_party/PureDOOM.h`).
+pub mod doom_key {
+    pub const TAB: i64 = 9;
+    pub const ENTER: i64 = 13;
+    pub const ESCAPE: i64 = 27;
+    pub const SPACE: i64 = 32;
+    pub const BACKSPACE: i64 = 127;
+    pub const CTRL: i64 = 0x80 + 0x1d;
+    pub const SHIFT: i64 = 0x80 + 0x36;
+    pub const ALT: i64 = 0x80 + 0x38;
+    pub const LEFT_ARROW: i64 = 0xac;
+    pub const UP_ARROW: i64 = 0xad;
+    pub const RIGHT_ARROW: i64 = 0xae;
+    pub const DOWN_ARROW: i64 = 0xaf;
+    pub const PAUSE: i64 = 0xff;
+    /// `F1..=F12` -> `f_key(n)` (F11/F12 use the 0x57/0x58 row).
+    pub const fn f_key(n: i64) -> i64 {
+        match n {
+            11 => 0x80 + 0x57,
+            12 => 0x80 + 0x58,
+            _ => 0x80 + 0x3b + (n - 1),
+        }
+    }
+}
+
 pub struct Host {
     lazy: LazyCompiledProgram,
     ctx: RuntimeCtx,
     tick_fn: Val,
     fb_info_fn: Val,
+    /// Keyboard closures from the optional 5-field pack shape
+    /// (`doom_guest_key_down`/`up`); `None` on legacy 3-field flats.
+    key_down_fn: Option<Val>,
+    key_up_fn: Option<Val>,
     watermark: ArenaWatermark,
     pub startup_ms: f64,
     pub init_ms: f64,
@@ -127,10 +157,15 @@ impl Host {
                 .map_err(|e| format!("root Constr 0: {e:?}"))?;
             (t, f.to_vec())
         };
-        if tag != 0 || fields.len() != 3 {
-            return Err(format!("root: expected Constr 0 [init,tick,fb_info], got tag {tag} / {} fields", fields.len()));
+        if tag != 0 || !(fields.len() == 3 || fields.len() == 5) {
+            return Err(format!("root: expected Constr 0 [init,tick,fb_info] or [init,tick,fb_info,key_down,key_up], got tag {tag} / {} fields", fields.len()));
         }
         let (init_fn, tick_fn, fb_info_fn) = (fields[0], fields[1], fields[2]);
+        let (key_down_fn, key_up_fn) = if fields.len() == 5 {
+            (Some(fields[3]), Some(fields[4]))
+        } else {
+            (None, None)
+        };
         // Lazy Tier-2 startup: decode + IR lower + lazy compile +
         // entry evaluation (pack construction), before guest init.
         let startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -158,11 +193,40 @@ impl Host {
             ctx,
             tick_fn,
             fb_info_fn,
+            key_down_fn,
+            key_up_fn,
             watermark,
             startup_ms,
             init_ms,
             tic_count: 0,
         })
+    }
+
+    /// Whether the guest flat carries keyboard closures (5-field
+    /// pack). Legacy 3-field flats run keyless (attract mode only).
+    pub fn has_keyboard(&self) -> bool {
+        self.key_down_fn.is_some()
+    }
+
+    /// Inject a PureDOOM key-down event (`doom_key_t` value, see
+    /// [`doom_key`]). Returns `Ok(false)` (no-op) when the guest has
+    /// no keyboard export, `Ok(true)` when the event was posted.
+    pub fn key_down(&mut self, key: i64) -> Result<bool, String> {
+        self.post_key(self.key_down_fn, key, "key_down")
+    }
+
+    /// Inject a PureDOOM key-up event; see [`Self::key_down`].
+    pub fn key_up(&mut self, key: i64) -> Result<bool, String> {
+        self.post_key(self.key_up_fn, key, "key_up")
+    }
+
+    fn post_key(&mut self, f: Option<Val>, key: i64, what: &str) -> Result<bool, String> {
+        let Some(f) = f else { return Ok(false) };
+        self.lazy
+            .call_closure_in_ctx(f, encode_fixnum(key), &mut self.ctx)
+            .map_err(|e| format!("{what}({key}): {e:?}"))?;
+        self.ctx.reset_to_watermark(self.watermark);
+        Ok(true)
     }
 
     pub fn tick(&mut self, tic_num: i64) -> Result<(), String> {
@@ -229,5 +293,108 @@ impl Host {
 
     pub fn stats(&self) -> uplcrane::LazyStats {
         self.lazy.stats()
+    }
+}
+
+/// Candidate guest-flat file names for zero-config discovery.
+pub const FLAT_NAMES: &[&str] = &["doom_guest.flat"];
+/// Candidate WAD file names, in priority order: a user-dropped
+/// `DOOM1.WAD`/`doom.wad` next to the binary wins over the bundled
+/// `freedoom1.wad`. Matching is case-insensitive.
+pub const WAD_NAMES: &[&str] = &["DOOM1.WAD", "doom.wad", "freedoom1.wad", "DOOM.WAD", "doom2.wad"];
+
+/// Search `dirs` (in order) for any of `names` (in order,
+/// case-insensitively). Returns the first existing file.
+pub fn find_asset_in(dirs: &[std::path::PathBuf], names: &[&str]) -> Option<std::path::PathBuf> {
+    for dir in dirs {
+        // Exact-case fast path first (all names, in priority order),
+        // then a case-insensitive directory scan per name.
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let entries: Vec<_> = entries.flatten().collect();
+            for name in names {
+                for e in &entries {
+                    if e.file_name().to_string_lossy().eq_ignore_ascii_case(name)
+                        && e.path().is_file()
+                    {
+                        return Some(e.path());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Directories searched for assets when no `--flat`/`--wad` path is
+/// given: next to the executable (and its `build/`/`assets/`
+/// subdirs), then the current directory (and `build/`/`assets/`,
+/// plus the `doom/`-prefixed dev layout when run from the repo root).
+pub fn asset_search_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("build"));
+            dirs.push(parent.join("assets"));
+        }
+    }
+    for rel in [".", "build", "assets", "doom/build", "doom/assets"] {
+        dirs.push(std::path::PathBuf::from(rel));
+    }
+    dirs
+}
+
+/// Zero-config asset lookup: an explicit path wins, otherwise
+/// [`find_asset_in`] over [`asset_search_dirs`].
+pub fn find_asset(explicit: Option<&Path>, names: &[&str]) -> Option<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    find_asset_in(&asset_search_dirs(), names)
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("uplc-doom-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn user_wad_wins_over_bundled_and_case_insensitive() {
+        let d = tmpdir("wad");
+        std::fs::write(d.join("freedoom1.wad"), b"x").unwrap();
+        std::fs::write(d.join("DOOM1.WAD"), b"x").unwrap();
+        let hit = find_asset_in(&[d.clone()], WAD_NAMES).unwrap();
+        assert!(hit.ends_with("DOOM1.WAD"), "hit {hit:?}");
+        // Lowercase drop-in also found.
+        std::fs::remove_file(d.join("DOOM1.WAD")).unwrap();
+        std::fs::write(d.join("doom.wad"), b"x").unwrap();
+        let hit = find_asset_in(&[d.clone()], WAD_NAMES).unwrap();
+        assert!(hit.ends_with("doom.wad"), "hit {hit:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn earlier_dir_wins() {
+        let a = tmpdir("a");
+        let b = tmpdir("b");
+        std::fs::write(a.join("doom_guest.flat"), b"x").unwrap();
+        std::fs::write(b.join("doom_guest.flat"), b"x").unwrap();
+        let hit = find_asset_in(&[b.clone(), a.clone()], FLAT_NAMES).unwrap();
+        assert!(hit.starts_with(&b), "hit {hit:?}");
+        assert!(find_asset_in(&[a.join("nope")], FLAT_NAMES).is_none());
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
     }
 }

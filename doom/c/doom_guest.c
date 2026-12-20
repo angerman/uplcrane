@@ -10,7 +10,8 @@
  * the freedoom1.wad size vs 32 MiB linear-memory arithmetic).
  *
  * Exports (wasm): doom_guest_init(wad_ptr, wad_len), doom_guest_tick(tic),
- * doom_guest_fb_ptr() -> 320x200 RGBA fb, doom_guest_gametic().
+ * doom_guest_fb_ptr() -> 320x200 RGBA fb, doom_guest_gametic(),
+ * doom_guest_key_down(key), doom_guest_key_up(key).
  */
 /* Compiler-provided types only: no libc headers exist in the wasm32
  * -nostdlib build (and nix clang's resource headers are not on its
@@ -251,6 +252,15 @@ void doom_guest_init(const void *wad_ptr, int wad_len) {
     doom_set_resolution(320, 200);
     doom_init(1, g_argv, 0);
 }
+
+/* Keyboard wrappers (PureDOOM doom_key_down/up -> ev_keydown/ev_keyup
+ * events). Exported so interactive hosts (uplc-doom) can inject keys;
+ * the headless DEMO1 path never calls them, so parity is unaffected.
+ * `key` uses the PureDOOM doom_key_t values (ASCII for printable keys,
+ * 0xac..0xaf for arrows, 0x80+n scancodes for modifiers/F-keys). */
+void doom_guest_key_down(int key) { doom_key_down((doom_key_t)key); }
+
+void doom_guest_key_up(int key) { doom_key_up((doom_key_t)key); }
 
 void doom_guest_tick(int tic_num) {
     g_tic = tic_num;

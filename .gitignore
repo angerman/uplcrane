@@ -4,3 +4,6 @@
 /gpt2_pure.flat
 /prompt.bin
 /models
+
+# uplc-doom release packaging output (never commit zips/blobs)
+/dist/

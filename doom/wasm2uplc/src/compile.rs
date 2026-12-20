@@ -1634,7 +1634,11 @@ fn resolve_debruijn<'a>(t: &'a mut Term, scope: &mut Vec<&'a str>) -> Result<()>
 }
 
 /// Lower a parsed module to a top-level
-/// `Constr 0 [init_fn, tick_fn, fb_info_fn]` program.
+/// `Constr 0 [init_fn, tick_fn, fb_info_fn]` program, extended to
+/// `Constr 0 [init_fn, tick_fn, fb_info_fn, key_down_fn, key_up_fn]`
+/// when the guest exports `doom_guest_key_down`/`doom_guest_key_up`
+/// (a missing export of the pair becomes a no-op `unit` closure).
+/// Guests without keyboard exports keep the legacy 3-field shape.
 ///
 /// Runs on a dedicated 64 MiB-stack thread: `seq` recurses over every
 /// instruction in a sequence (PureDOOM's largest function has ~6.4k) and
@@ -1838,10 +1842,34 @@ fn lower_module_inner(m: &Module, cfg: &LowerConfig) -> Result<Program> {
         )
     };
 
-    let top = Term::Constr {
-        tag: 0,
-        fields: vec![init_fn, tick_fn, fb_info_fn],
-    };
+    // Optional keyboard fns: key_down_fn(key)/key_up_fn(key) wrapping
+    // the doom_guest_key_down/up exports (int key -> unit). Present
+    // only when at least one export exists, so legacy guests keep the
+    // exact 3-field pack.
+    let mut fields = vec![init_fn, tick_fn, fb_info_fn];
+    let has_keys = m.export_func("doom_guest_key_down").is_some()
+        || m.export_func("doom_guest_key_up").is_some();
+    if has_keys {
+        for export in ["doom_guest_key_down", "doom_guest_key_up"] {
+            let k = c.names.fresh();
+            let key_fn = match exported_call(&mut c, &pack_var, export, vec![var(&k)])? {
+                Some(call) => {
+                    let fidx = m.export_func(export).unwrap();
+                    let nr = m.func_type(fidx)?.results.len();
+                    let body = if nr == 0 {
+                        seq(&mut c.names, vec![call], unit())
+                    } else {
+                        call
+                    };
+                    lam(&k, body)
+                }
+                None => lam(&k, unit()),
+            };
+            fields.push(key_fn);
+        }
+    }
+
+    let top = Term::Constr { tag: 0, fields };
     let mut term = app(lam(&pack_var, top), pack_val);
     resolve_debruijn(&mut term, &mut Vec::new())?;
     Ok(Program {

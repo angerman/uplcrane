@@ -12,6 +12,14 @@ path = "src/main.rs"
 name = "hydra-doom-host"
 path = "src/hydra_main.rs"
 
+# Friendly end-user binary: zero-config unzip-and-run windowed DOOM.
+# Links ONLY OS system frameworks/libraries (minifb: Cocoa/AppKit on
+# macOS, Win32 on Windows, runtime-dlopen'd libX11 on Linux) — zero
+# Homebrew/Nix/SDL2 dylibs. See src/bin/uplc_doom.rs.
+[[bin]]
+name = "uplc-doom"
+path = "src/bin/uplc_doom.rs"
+
 [features]
 default = []
 # Optional SDL2 framebuffer window (dlopen-based at runtime, like
@@ -23,3 +31,6 @@ sdl2 = []
 uplcrane = { path = ".." }
 libc = "0.2"
 sha2 = "0.10"
+# Pure-Rust-ish zero-external-runtime window backend for uplc-doom
+# (system frameworks only; see [[bin]] note above).
+minifb = "0.28"
