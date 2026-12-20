@@ -302,9 +302,11 @@ impl fmt::Display for PlutusData {
     }
 }
 
+#[cfg(feature = "bls")]
 #[derive(Clone, Copy)]
 pub struct BlsG1(pub blst::blst_p1);
 
+#[cfg(feature = "bls")]
 impl BlsG1 {
     pub fn zero() -> Self {
         Self(blst::blst_p1::default())
@@ -340,12 +342,39 @@ impl BlsG1 {
     }
 }
 
+#[cfg(feature = "bls")]
 impl PartialEq for BlsG1 {
     fn eq(&self, other: &Self) -> bool {
         unsafe { blst::blst_p1_is_equal(&self.0, &other.0) }
     }
 }
+#[cfg(feature = "bls")]
 impl Eq for BlsG1 {}
+
+#[cfg(not(feature = "bls"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BlsG1(pub [u8; 48]);
+
+#[cfg(not(feature = "bls"))]
+impl BlsG1 {
+    pub fn zero() -> Self {
+        Self([0u8; 48])
+    }
+    pub fn compress(&self) -> [u8; 48] {
+        self.0
+    }
+    pub fn from_compressed(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != 48 {
+            return Err(format!(
+                "invalid G1 compressed length: {} (expected 48)",
+                bytes.len()
+            ));
+        }
+        let mut out = [0u8; 48];
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+}
 
 impl fmt::Debug for BlsG1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -363,9 +392,11 @@ impl fmt::Display for BlsG1 {
     }
 }
 
+#[cfg(feature = "bls")]
 #[derive(Clone, Copy)]
 pub struct BlsG2(pub blst::blst_p2);
 
+#[cfg(feature = "bls")]
 impl BlsG2 {
     pub fn zero() -> Self {
         Self(blst::blst_p2::default())
@@ -401,12 +432,39 @@ impl BlsG2 {
     }
 }
 
+#[cfg(feature = "bls")]
 impl PartialEq for BlsG2 {
     fn eq(&self, other: &Self) -> bool {
         unsafe { blst::blst_p2_is_equal(&self.0, &other.0) }
     }
 }
+#[cfg(feature = "bls")]
 impl Eq for BlsG2 {}
+
+#[cfg(not(feature = "bls"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BlsG2(pub [u8; 96]);
+
+#[cfg(not(feature = "bls"))]
+impl BlsG2 {
+    pub fn zero() -> Self {
+        Self([0u8; 96])
+    }
+    pub fn compress(&self) -> [u8; 96] {
+        self.0
+    }
+    pub fn from_compressed(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != 96 {
+            return Err(format!(
+                "invalid G2 compressed length: {} (expected 96)",
+                bytes.len()
+            ));
+        }
+        let mut out = [0u8; 96];
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+}
 
 impl fmt::Debug for BlsG2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -424,15 +482,22 @@ impl fmt::Display for BlsG2 {
     }
 }
 
+#[cfg(feature = "bls")]
 #[derive(Clone)]
 pub struct BlsMlResult(pub Box<blst::blst_fp12>);
 
+#[cfg(feature = "bls")]
 impl PartialEq for BlsMlResult {
     fn eq(&self, other: &Self) -> bool {
         unsafe { blst::blst_fp12_is_equal(&*self.0, &*other.0) }
     }
 }
+#[cfg(feature = "bls")]
 impl Eq for BlsMlResult {}
+
+#[cfg(not(feature = "bls"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct BlsMlResult(pub Box<[u8; 96]>);
 
 impl fmt::Debug for BlsMlResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

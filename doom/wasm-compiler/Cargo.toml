@@ -1,0 +1,17 @@
+[package]
+name = "uplcrane-wasm-compiler"
+version = "0.1.0"
+edition = "2024"
+description = "wasm32 build of the uplcrane UPLC-to-WASM compiler (browser JIT)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+uplcrane = { path = "../..", default-features = false, features = ["wasm-backend"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
