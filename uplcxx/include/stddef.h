@@ -13,6 +13,14 @@ typedef __PTRDIFF_TYPE__ ptrdiff_t;
 typedef decltype(nullptr) nullptr_t;
 #endif
 
+#ifndef NULL
+#ifdef __cplusplus
+#define NULL __null
+#else
+#define NULL ((void *)0)
+#endif
+#endif
+
 #ifndef offsetof
 #define offsetof(type, member) __builtin_offsetof(type, member)
 #endif

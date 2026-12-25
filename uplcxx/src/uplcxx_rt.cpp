@@ -313,4 +313,10 @@ void operator delete(void *p, std::align_val_t) noexcept {
 void operator delete[](void *p, std::align_val_t) noexcept {
     raw_aligned_free(p);
 }
+void operator delete(void *p, size_t, std::align_val_t) noexcept {
+    raw_aligned_free(p);
+}
+void operator delete[](void *p, size_t, std::align_val_t) noexcept {
+    raw_aligned_free(p);
+}
 #endif
