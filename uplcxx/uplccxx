@@ -1,0 +1,152 @@
+#!/bin/sh
+# uplccxx — freestanding C++17/20 -> wasm32 -> .flat (wasm2uplc) driver.
+#
+# Usage: uplccxx <input.cpp...> -o <out.flat> [--mem-size BYTES]
+#                 [--std c++17|c++20] [--keep-wasm]
+#
+# Wraps clang++ --target=wasm32 -O2 -nostdlib (freestanding runtime in
+# uplcxx/src/uplcxx_rt.cpp) + wasm2uplc. Toolchain discovery mirrors
+# doom/scripts/build_guest.sh: $CLANGXX, else clang++/wasm-ld on PATH
+# (or beside clang++), else the nix-store emscripten LLVM, else
+# nix-shell. wasm2uplc discovery: $WASM2UPLC, else
+# <repo>/target/{release,debug}/wasm2uplc, else cargo build.
+# MEM_BYTES env overrides the default 32 MiB linear memory.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$SCRIPT_DIR")
+RT_INC="$SCRIPT_DIR/include"
+RT_SRC="$SCRIPT_DIR/src/uplcxx_rt.cpp"
+
+STD=c++17
+MEM_BYTES="${MEM_BYTES:-33554432}"
+KEEP_WASM=0
+OUT=""
+INPUTS=""
+
+usage() {
+    echo "usage: uplccxx <input.cpp...> -o <out.flat> [--mem-size BYTES] [--std c++17|c++20] [--keep-wasm]" >&2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|--output)
+            [ $# -ge 2 ] || { usage; exit 2; }
+            OUT=$2; shift 2 ;;
+        --mem-size)
+            [ $# -ge 2 ] || { usage; exit 2; }
+            MEM_BYTES=$2; shift 2 ;;
+        --std)
+            [ $# -ge 2 ] || { usage; exit 2; }
+            STD=$2; shift 2 ;;
+        --keep-wasm)
+            KEEP_WASM=1; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        -*)
+            echo "uplccxx: unknown option $1" >&2; usage; exit 2 ;;
+        *)
+            INPUTS="$INPUTS $1"; shift ;;
+    esac
+done
+[ -n "$OUT" ] && [ -n "$INPUTS" ] || { usage; exit 2; }
+case "$STD" in
+    c++17|c++20) ;;
+    *) echo "uplccxx: --std must be c++17 or c++20 (got $STD)" >&2; exit 2 ;;
+esac
+
+# --- clang++ / wasm-ld discovery (mirrors doom/scripts/build_guest.sh) ---
+WASM_LD_DIR=""
+pick_clangxx() {
+    # $1 = candidate clang++ path; succeed if wasm-ld is beside it or on PATH.
+    d=$(dirname "$1")
+    if [ -x "$d/wasm-ld" ]; then
+        WASM_LD_DIR="$d"; return 0
+    fi
+    if command -v wasm-ld >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+CLANGXX_BIN=""
+if [ -n "${CLANGXX:-}" ]; then
+    CLANGXX_BIN=$CLANGXX
+elif [ -n "${CLANG:-}" ]; then
+    # $CLANG may name clang; prefer its clang++ sibling.
+    d=$(dirname "$CLANG")
+    if [ -x "$d/clang++" ]; then CLANGXX_BIN="$d/clang++"; else CLANGXX_BIN=$CLANG; fi
+elif command -v clang++ >/dev/null 2>&1 && pick_clangxx "$(command -v clang++)"; then
+    CLANGXX_BIN=$(command -v clang++)
+else
+    for d in /nix/store/*emscripten-llvm*/bin /nix/store/*clang-*/bin; do
+        if [ -x "$d/clang++" ] && [ -x "$d/wasm-ld" ]; then
+            CLANGXX_BIN="$d/clang++"; WASM_LD_DIR="$d"; break
+        fi
+    done
+fi
+if [ -z "$CLANGXX_BIN" ]; then
+    echo "uplccxx: no wasm32 clang++ found; trying nix-shell..." >&2
+    exec nix-shell -p llvmPackages.clang-unwrapped lld --run "sh $0 $*"
+fi
+# Re-check PATH candidate: Apple clang ships no wasm-ld, so a PATH
+# clang++ without a usable wasm-ld must fall through to the nix store.
+if [ -z "$WASM_LD_DIR" ] && ! command -v wasm-ld >/dev/null 2>&1; then
+    d=$(dirname "$CLANGXX_BIN")
+    if [ ! -x "$d/wasm-ld" ]; then
+        for nd in /nix/store/*emscripten-llvm*/bin /nix/store/*clang-*/bin; do
+            if [ -x "$nd/clang++" ] && [ -x "$nd/wasm-ld" ]; then
+                CLANGXX_BIN="$nd/clang++"; WASM_LD_DIR="$nd"; break
+            fi
+        done
+    fi
+fi
+[ -n "$WASM_LD_DIR" ] && PATH="$WASM_LD_DIR:$PATH" && export PATH
+echo "uplccxx: clang++: $CLANGXX_BIN ($("$CLANGXX_BIN" --version | head -1))" >&2
+
+# --- wasm2uplc discovery ---
+WASM2UPLC_BIN="${WASM2UPLC:-}"
+if [ -z "$WASM2UPLC_BIN" ]; then
+    for cand in "$ROOT/target/release/wasm2uplc" "$ROOT/target/debug/wasm2uplc"; do
+        if [ -x "$cand" ]; then WASM2UPLC_BIN=$cand; break; fi
+    done
+fi
+if [ -z "$WASM2UPLC_BIN" ]; then
+    CARGO_BIN="${CARGO:-}"
+    if [ -z "$CARGO_BIN" ]; then
+        if command -v cargo >/dev/null 2>&1; then
+            CARGO_BIN=$(command -v cargo)
+        else
+            for cand in "$HOME"/.rustup/toolchains/*/bin/cargo "$HOME/.cargo/bin/cargo"; do
+                if [ -x "$cand" ]; then CARGO_BIN=$cand; break; fi
+            done
+        fi
+    fi
+    [ -n "$CARGO_BIN" ] || { echo "uplccxx: cargo not found; build wasm2uplc first: cargo build -p wasm2uplc --release" >&2; exit 1; }
+    PATH="$(dirname "$CARGO_BIN"):$PATH"; export PATH
+    echo "uplccxx: building wasm2uplc ($CARGO_BIN build -p wasm2uplc --release)..." >&2
+    (cd "$ROOT" && "$CARGO_BIN" build -p wasm2uplc --release >&2)
+    WASM2UPLC_BIN="$ROOT/target/release/wasm2uplc"
+fi
+
+# --- compile to wasm, then lower to .flat ---
+mkdir -p "$(dirname "$OUT")"
+if [ "$KEEP_WASM" = 1 ]; then
+    WASM_OUT=$(echo "$OUT" | sed 's/\.flat$/.wasm/')
+else
+    WASM_OUT=$(mktemp -t uplccxx.XXXXXX).wasm
+fi
+echo "uplccxx: building $WASM_OUT (initial=max=${MEM_BYTES} bytes, $STD)" >&2
+# shellcheck disable=SC2086
+"$CLANGXX_BIN" --target=wasm32 -O2 -std=$STD -fno-exceptions -fno-rtti \
+    -fno-threadsafe-statics -nostdlib -fno-builtin -w \
+    -I"$RT_INC" $INPUTS "$RT_SRC" \
+    -Wl,--no-entry -Wl,--export-memory \
+    -Wl,--export=doom_guest_init -Wl,--export=doom_guest_tick \
+    -Wl,--export=doom_guest_fb_ptr -Wl,--export=doom_guest_gametic \
+    -Wl,--initial-memory="$MEM_BYTES" -Wl,--max-memory="$MEM_BYTES" \
+    -Wl,-z,stack-size=65536 -Wl,--stack-first \
+    -o "$WASM_OUT"
+echo "uplccxx: lowering $WASM_OUT -> $OUT (--mem-size $MEM_BYTES)" >&2
+"$WASM2UPLC_BIN" "$WASM_OUT" -o "$OUT" --mem-size "$MEM_BYTES"
+if [ "$KEEP_WASM" != 1 ]; then rm -f "$WASM_OUT"; fi
+ls -l "$OUT" >&2
