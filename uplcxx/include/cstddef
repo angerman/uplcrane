@@ -1,0 +1,9 @@
+// cstddef — freestanding <cstddef> for wasm32 guests (see stddef.h).
+#pragma once
+#include <stddef.h>
+
+namespace std {
+using ::size_t;
+using ::ptrdiff_t;
+using ::nullptr_t;
+} // namespace std

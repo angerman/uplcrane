@@ -1,0 +1,16 @@
+// cstring — freestanding <cstring> for wasm32 guests (see string.h).
+#pragma once
+#include <string.h>
+
+namespace std {
+using ::memcpy;
+using ::memset;
+using ::memmove;
+using ::memcmp;
+using ::strlen;
+using ::strcmp;
+using ::strncmp;
+using ::strcpy;
+using ::strncpy;
+using ::strchr;
+} // namespace std

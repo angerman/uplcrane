@@ -7,6 +7,7 @@
 // --stack-first -z stack-size=65536). Native builds use a static array
 // so the native reference and the wasm guest allocate identically.
 #include "uplcxx_rt.hpp"
+#include "string.h" // freestanding declarations (uplcxx/include)
 
 namespace {
 
@@ -224,6 +225,51 @@ int memcmp(const void *a, const void *b, size_t n) {
         y++;
     }
     return 0;
+}
+size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+int strncmp(const char *a, const char *b, size_t n) {
+    while (n-- > 0 && *a && *a == *b) {
+        a++;
+        b++;
+    }
+    if (n == (size_t)-1) // n was 0: strings compare equal
+        return 0;
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+char *strcpy(char *dst, const char *src) {
+    char *d = dst;
+    while ((*d++ = *src++) != 0)
+        ;
+    return dst;
+}
+char *strncpy(char *dst, const char *src, size_t n) {
+    size_t i = 0;
+    for (; i < n && src[i]; i++)
+        dst[i] = src[i];
+    for (; i < n; i++)
+        dst[i] = 0;
+    return dst;
+}
+char *strchr(const char *s, int c) {
+    char ch = (char)c;
+    while (*s != ch) {
+        if (*s == 0)
+            return nullptr;
+        s++;
+    }
+    return (char *)s;
 }
 #endif
 

@@ -6,10 +6,17 @@
 // __cxa_atexit no-op, and memcpy/memset/memmove/memcmp on wasm32.
 // Compile guests with:
 //   -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdlib
+//
+// Standard-name freestanding headers (<new>, <cstdint>, <cstring>,
+// <algorithm>, uplcxx_fixed.hpp, uplcxx_fb.hpp, ...) live alongside
+// this header in uplcxx/include and are usable via -I uplcxx/include.
 #pragma once
 
-// Compiler-provided types only: no libc/libstdc++ headers exist in the
-// wasm32 -nostdlib build (same reason doom_guest.c avoids includes).
+// <new> provides std::nothrow_t / std::nothrow / std::align_val_t and
+// the global operator new/delete declarations (ours via -I, else the
+// host's — both spell the same types/signatures).
+#include <new>
+
 typedef __SIZE_TYPE__ size_t;
 typedef __UINTPTR_TYPE__ uintptr_t;
 typedef __UINT32_TYPE__ uint32_t;
@@ -21,13 +28,6 @@ typedef __INT8_TYPE__ int8_t;
 
 namespace std {
 typedef ::size_t size_t;
-struct nothrow_t {
-    explicit nothrow_t() = default;
-};
-inline constexpr nothrow_t nothrow{};
-#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
-enum class align_val_t : size_t {};
-#endif
 } // namespace std
 
 namespace uplcxx {
@@ -58,21 +58,3 @@ void uplcxx_free(void *p) noexcept;
 void uplcxx_heap_reset() noexcept;
 void uplcxx_run_ctors() noexcept;
 }
-
-// Global allocation functions (declared here so -nostdlib guests see
-// them without <new> from libstdc++).
-void *operator new(size_t n);
-void *operator new[](size_t n);
-void *operator new(size_t n, const std::nothrow_t &) noexcept;
-void *operator new[](size_t n, const std::nothrow_t &) noexcept;
-void operator delete(void *p) noexcept;
-void operator delete[](void *p) noexcept;
-void operator delete(void *p, size_t) noexcept;   // C++14 sized delete
-void operator delete[](void *p, size_t) noexcept; // C++14 sized delete
-
-#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
-void *operator new(size_t n, std::align_val_t a);
-void *operator new[](size_t n, std::align_val_t a);
-void operator delete(void *p, std::align_val_t) noexcept;
-void operator delete[](void *p, std::align_val_t) noexcept;
-#endif
