@@ -1,16 +1,50 @@
 #!/bin/sh
-# uplccxx — freestanding C++17/20 -> wasm32 -> .flat (wasm2uplc) driver.
+# uplccxx — freestanding C/C++ -> wasm32 -> .flat (wasm2uplc) driver.
 #
-# Usage: uplccxx <input.cpp...> -o <out.flat> [--mem-size BYTES]
-#                 [--std c++17|c++20] [--keep-wasm]
+# Usage:
+#   uplccxx <input.c|input.cpp...> -o <out.flat|out.wasm> [options]
 #
-# Wraps clang++ --target=wasm32 -O2 -nostdlib (freestanding runtime in
-# uplcxx/src/uplcxx_rt.cpp) + wasm2uplc. Toolchain discovery mirrors
-# doom/scripts/build_guest.sh: $CLANGXX, else clang++/wasm-ld on PATH
-# (or beside clang++), else the nix-store emscripten LLVM, else
-# nix-shell. wasm2uplc discovery: $WASM2UPLC, else
-# <repo>/target/{release,debug}/wasm2uplc, else cargo build.
-# MEM_BYTES env overrides the default 32 MiB linear memory.
+# Options:
+#   -I<dir> | -I <dir>            include path (repeatable)
+#   -D<name>[=value] | -D <...>  preprocessor define (repeatable)
+#   -O0|-O1|-O2|-O3|-Os|-Oz       optimization level (default -O2)
+#   --std <std>                   c99|gnu99|c11|gnu11|c++11|c++14|c++17|c++20
+#                                 (default c++17; .c files always compile
+#                                 with a C dialect, .cpp files with a C++
+#                                 dialect — mixed C/C++ guests work)
+#   --export <sym>                wasm export (repeatable; default:
+#                                 doom_guest_init doom_guest_tick
+#                                 doom_guest_fb_ptr doom_guest_gametic)
+#   --gc-sections | --no-gc-sections
+#                                 link-time dead stripping (default on,
+#                                 adds -ffunction-sections -fdata-sections)
+#   --stack-size <bytes>          wasm stack size (default 65536)
+#   --mem-size <bytes>            linear memory (default 33554432;
+#                                 K/M/G suffixes allowed, e.g. 32M)
+#   --no-rt                       do not link uplcxx/src/uplcxx_rt.cpp
+#                                 (pure-C guests with their own runtime)
+#   --keep-wasm                   also keep the intermediate .wasm
+#   --wasm-only                   emit .wasm only (no .flat lowering)
+#   --emit-stats                  print "uplccxx-stats: functions=N
+#                                 wasm_bytes=N flat_bytes=N compile_time_s=N"
+#   --cflag <arg>                 extra compile flag (repeatable)
+#   --ldflag <arg>                extra wasm-ld flag (repeatable)
+#   -o <file> | --output <file>   output path
+#   -h | --help
+#
+# Toolchain discovery mirrors doom/scripts/build_guest.sh: $WASM_LD /
+# $CLANGXX / $CLANG, else clang++/wasm-ld on PATH (Apple clang ships no
+# wasm-ld, so a PATH clang++ without one falls through), else the
+# nix-store emscripten LLVM, else nix-shell. wasm2uplc discovery:
+# $WASM2UPLC, else <repo>/target/{release,debug}/wasm2uplc, else
+# cargo build. MEM_BYTES env overrides the default 32 MiB memory.
+#
+# Backwards compatible with:
+#   uplccxx <input.cpp...> -o <out.flat> [--mem-size BYTES]
+#           [--std c++17|c++20] [--keep-wasm]
+#
+# Note: like most shell drivers, paths/flags containing spaces are not
+# supported (arguments are word-split).
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
@@ -18,29 +52,117 @@ ROOT=$(dirname "$SCRIPT_DIR")
 RT_INC="$SCRIPT_DIR/include"
 RT_SRC="$SCRIPT_DIR/src/uplcxx_rt.cpp"
 
-STD=c++17
+STD=""
+OPT="-O2"
 MEM_BYTES="${MEM_BYTES:-33554432}"
+STACK_SIZE=65536
 KEEP_WASM=0
+WASM_ONLY=0
+EMIT_STATS=0
+GC_SECTIONS=1
+USE_RT=1
 OUT=""
 INPUTS=""
+INCS=""
+DEFS=""
+CFLAGS_EXTRA=""
+LDFLAGS_EXTRA=""
+EXPORTS=""
 
 usage() {
-    echo "usage: uplccxx <input.cpp...> -o <out.flat> [--mem-size BYTES] [--std c++17|c++20] [--keep-wasm]" >&2
+    echo "usage: uplccxx <input.c|input.cpp...> -o <out.flat> [options]" >&2
+    echo "  -I<dir>  -D<macro>  -O0|-O1|-O2|-O3|-Os|-Oz" >&2
+    echo "  --std c99|gnu99|c11|gnu11|c++11|c++14|c++17|c++20 (default c++17)" >&2
+    echo "  --export <sym> (repeatable; default doom_guest_*)" >&2
+    echo "  --gc-sections|--no-gc-sections  --stack-size <bytes>" >&2
+    echo "  --mem-size <bytes> (K/M/G ok)  --no-rt  --keep-wasm" >&2
+    echo "  --wasm-only  --emit-stats  --cflag <arg>  --ldflag <arg>" >&2
+}
+
+need_arg() {
+    # Called as: need_arg "$1" "$@"  ($1 = option, $2 = option again,
+    # $3 = its value). Succeed iff a value follows the option.
+    [ $# -ge 3 ] || { echo "uplccxx: $1 needs an argument" >&2; usage; exit 2; }
+}
+
+parse_bytes() {
+    # $1 = byte count, optional K/M/G suffix (case-insensitive).
+    # Echoes the number; exits 2 on malformed input.
+    v=$1
+    mult=1
+    case "$v" in
+        *[kK]) mult=1024; v=$(printf '%s' "$v" | sed 's/[kK]$//') ;;
+        *[mM]) mult=1048576; v=$(printf '%s' "$v" | sed 's/[mM]$//') ;;
+        *[gG]) mult=1073741824; v=$(printf '%s' "$v" | sed 's/[gG]$//') ;;
+    esac
+    case "$v" in
+        ''|*[!0-9]*)
+            echo "uplccxx: invalid byte count: $1" >&2; exit 2 ;;
+    esac
+    echo $((v * mult))
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -o|--output)
-            [ $# -ge 2 ] || { usage; exit 2; }
-            OUT=$2; shift 2 ;;
+            need_arg "$1" "$@"; OUT=$2; shift 2 ;;
+        -o*)
+            OUT=$(printf '%s' "$1" | sed 's/^-o//'); shift ;;
         --mem-size)
-            [ $# -ge 2 ] || { usage; exit 2; }
-            MEM_BYTES=$2; shift 2 ;;
+            need_arg "$1" "$@"; MEM_BYTES=$(parse_bytes "$2"); shift 2 ;;
+        --mem-size=*)
+            MEM_BYTES=$(parse_bytes "$(printf '%s' "$1" | sed 's/^--mem-size=//')"); shift ;;
+        --stack-size)
+            need_arg "$1" "$@"; STACK_SIZE=$(parse_bytes "$2"); shift 2 ;;
+        --stack-size=*)
+            STACK_SIZE=$(parse_bytes "$(printf '%s' "$1" | sed 's/^--stack-size=//')"); shift ;;
         --std)
-            [ $# -ge 2 ] || { usage; exit 2; }
-            STD=$2; shift 2 ;;
+            need_arg "$1" "$@"; STD=$2; shift 2 ;;
+        --std=*)
+            STD=$(printf '%s' "$1" | sed 's/^--std=//'); shift ;;
+        -std)
+            need_arg "$1" "$@"; STD=$2; shift 2 ;;
+        -std=*)
+            STD=$(printf '%s' "$1" | sed 's/^-std=//'); shift ;;
+        -I)
+            need_arg "$1" "$@"; INCS="$INCS -I$2"; shift 2 ;;
+        -I*)
+            INCS="$INCS $1"; shift ;;
+        -D)
+            need_arg "$1" "$@"; DEFS="$DEFS -D$2"; shift 2 ;;
+        -D*)
+            DEFS="$DEFS $1"; shift ;;
+        -O|-O0|-O1|-O2|-O3|-Os|-Oz)
+            OPT=$1; shift ;;
+        -O*)
+            echo "uplccxx: unknown optimization $1" >&2; usage; exit 2 ;;
+        --export)
+            need_arg "$1" "$@"; EXPORTS="$EXPORTS $2"; shift 2 ;;
+        --export=*)
+            EXPORTS="$EXPORTS $(printf '%s' "$1" | sed 's/^--export=//')"; shift ;;
+        --gc-sections)
+            GC_SECTIONS=1; shift ;;
+        --no-gc-sections)
+            GC_SECTIONS=0; shift ;;
+        --no-rt)
+            USE_RT=0; shift ;;
         --keep-wasm)
             KEEP_WASM=1; shift ;;
+        --wasm-only)
+            WASM_ONLY=1; shift ;;
+        --emit-stats)
+            EMIT_STATS=1; shift ;;
+        --cflag)
+            need_arg "$1" "$@"; CFLAGS_EXTRA="$CFLAGS_EXTRA $2"; shift 2 ;;
+        --cflag=*)
+            CFLAGS_EXTRA="$CFLAGS_EXTRA $(printf '%s' "$1" | sed 's/^--cflag=//')"; shift ;;
+        --ldflag)
+            need_arg "$1" "$@"; LDFLAGS_EXTRA="$LDFLAGS_EXTRA $2"; shift 2 ;;
+        --ldflag=*)
+            LDFLAGS_EXTRA="$LDFLAGS_EXTRA $(printf '%s' "$1" | sed 's/^--ldflag=//')"; shift ;;
+        --)
+            shift
+            while [ $# -gt 0 ]; do INPUTS="$INPUTS $1"; shift; done ;;
         -h|--help)
             usage; exit 0 ;;
         -*)
@@ -50,67 +172,100 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -n "$OUT" ] && [ -n "$INPUTS" ] || { usage; exit 2; }
+
+# Per-language dialect: the requested --std applies to its own language
+# family; the other family falls back to a safe default (c11 / c++17).
+C_STD=c11
+CXX_STD=c++17
 case "$STD" in
-    c++17|c++20) ;;
-    *) echo "uplccxx: --std must be c++17 or c++20 (got $STD)" >&2; exit 2 ;;
+    "")
+        ;;
+    c99|gnu99|c11|gnu11)
+        C_STD=$STD ;;
+    c++11|gnu++11)
+        CXX_STD=$STD ;;
+    c++14|gnu++14)
+        CXX_STD=$STD ;;
+    c++17|gnu++17)
+        CXX_STD=$STD ;;
+    c++20|gnu++20)
+        CXX_STD=$STD ;;
+    *)
+        echo "uplccxx: --std must be one of c99 gnu99 c11 gnu11 c++11 c++14 c++17 c++20 (got $STD)" >&2
+        exit 2 ;;
 esac
 
-# --- clang++ / wasm-ld discovery (mirrors doom/scripts/build_guest.sh) ---
-WASM_LD_DIR=""
-pick_clangxx() {
+START_S=$(date +%s)
+
+# --- clang / clang++ / wasm-ld discovery (mirrors doom/scripts/build_guest.sh) ---
+WASM_LD_BIN="${WASM_LD:-}"
+CLANG_BIN=""
+CLANGXX_BIN=""
+pick_wasm_ld() {
     # $1 = candidate clang++ path; succeed if wasm-ld is beside it or on PATH.
     d=$(dirname "$1")
     if [ -x "$d/wasm-ld" ]; then
-        WASM_LD_DIR="$d"; return 0
+        WASM_LD_BIN="$d/wasm-ld"; return 0
     fi
     if command -v wasm-ld >/dev/null 2>&1; then
-        return 0
+        WASM_LD_BIN=$(command -v wasm-ld); return 0
     fi
     return 1
 }
-CLANGXX_BIN=""
+NIX_LLVM_DIR=""
+for d in /nix/store/*emscripten-llvm*/bin /nix/store/*clang-*/bin; do
+    if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/wasm-ld" ]; then
+        NIX_LLVM_DIR=$d
+        break
+    fi
+done
+NIX_LLVM_DIR=${NIX_LLVM_DIR:-}
 if [ -n "${CLANGXX:-}" ]; then
     CLANGXX_BIN=$CLANGXX
+    [ -z "$WASM_LD_BIN" ] && pick_wasm_ld "$CLANGXX_BIN" || true
 elif [ -n "${CLANG:-}" ]; then
-    # $CLANG may name clang; prefer its clang++ sibling.
+    CLANG_BIN=$CLANG
     d=$(dirname "$CLANG")
     if [ -x "$d/clang++" ]; then CLANGXX_BIN="$d/clang++"; else CLANGXX_BIN=$CLANG; fi
-elif command -v clang++ >/dev/null 2>&1 && pick_clangxx "$(command -v clang++)"; then
+    [ -z "$WASM_LD_BIN" ] && pick_wasm_ld "$CLANGXX_BIN" || true
+elif command -v clang++ >/dev/null 2>&1 && pick_wasm_ld "$(command -v clang++)"; then
     CLANGXX_BIN=$(command -v clang++)
 else
-    for d in /nix/store/*emscripten-llvm*/bin /nix/store/*clang-*/bin; do
-        if [ -x "$d/clang++" ] && [ -x "$d/wasm-ld" ]; then
-            CLANGXX_BIN="$d/clang++"; WASM_LD_DIR="$d"; break
-        fi
-    done
-fi
-if [ -z "$CLANGXX_BIN" ]; then
-    echo "uplccxx: no wasm32 clang++ found; trying nix-shell..." >&2
-    exec nix-shell -p llvmPackages.clang-unwrapped lld --run "sh $0 $*"
-fi
-# Re-check PATH candidate: Apple clang ships no wasm-ld, so a PATH
-# clang++ without a usable wasm-ld must fall through to the nix store.
-if [ -z "$WASM_LD_DIR" ] && ! command -v wasm-ld >/dev/null 2>&1; then
-    d=$(dirname "$CLANGXX_BIN")
-    if [ ! -x "$d/wasm-ld" ]; then
-        for nd in /nix/store/*emscripten-llvm*/bin /nix/store/*clang-*/bin; do
-            if [ -x "$nd/clang++" ] && [ -x "$nd/wasm-ld" ]; then
-                CLANGXX_BIN="$nd/clang++"; WASM_LD_DIR="$nd"; break
-            fi
-        done
+    # No usable clang++ on PATH (e.g. Apple clang has no wasm-ld): fall
+    # through to the nix-store LLVM instead of failing pick.
+    if [ -n "$NIX_LLVM_DIR" ]; then
+        CLANGXX_BIN="$NIX_LLVM_DIR/clang++"
+        WASM_LD_BIN="$NIX_LLVM_DIR/wasm-ld"
+    elif command -v clang++ >/dev/null 2>&1; then
+        CLANGXX_BIN=$(command -v clang++)
     fi
 fi
-[ -n "$WASM_LD_DIR" ] && PATH="$WASM_LD_DIR:$PATH" && export PATH
+# PATH clang++ without a usable wasm-ld must fall through to nix store.
+if [ -z "$WASM_LD_BIN" ]; then
+    if [ -n "$NIX_LLVM_DIR" ]; then
+        CLANGXX_BIN="$NIX_LLVM_DIR/clang++"
+        WASM_LD_BIN="$NIX_LLVM_DIR/wasm-ld"
+    fi
+fi
+if [ -z "$CLANGXX_BIN" ] || [ -z "$WASM_LD_BIN" ]; then
+    echo "uplccxx: no wasm32 clang++/wasm-ld found; trying nix-shell..." >&2
+    exec nix-shell -p llvmPackages.clang-unwrapped lld --run "sh $0 $*"
+fi
+if [ -z "$CLANG_BIN" ]; then
+    d=$(dirname "$CLANGXX_BIN")
+    if [ -x "$d/clang" ]; then CLANG_BIN="$d/clang"; else CLANG_BIN=clang; fi
+fi
 echo "uplccxx: clang++: $CLANGXX_BIN ($("$CLANGXX_BIN" --version | head -1))" >&2
+echo "uplccxx: wasm-ld: $WASM_LD_BIN" >&2
 
-# --- wasm2uplc discovery ---
+# --- wasm2uplc discovery (not needed for --wasm-only) ---
 WASM2UPLC_BIN="${WASM2UPLC:-}"
-if [ -z "$WASM2UPLC_BIN" ]; then
+if [ "$WASM_ONLY" != 1 ] && [ -z "$WASM2UPLC_BIN" ]; then
     for cand in "$ROOT/target/release/wasm2uplc" "$ROOT/target/debug/wasm2uplc"; do
         if [ -x "$cand" ]; then WASM2UPLC_BIN=$cand; break; fi
     done
 fi
-if [ -z "$WASM2UPLC_BIN" ]; then
+if [ "$WASM_ONLY" != 1 ] && [ -z "$WASM2UPLC_BIN" ]; then
     CARGO_BIN="${CARGO:-}"
     if [ -z "$CARGO_BIN" ]; then
         if command -v cargo >/dev/null 2>&1; then
@@ -128,25 +283,107 @@ if [ -z "$WASM2UPLC_BIN" ]; then
     WASM2UPLC_BIN="$ROOT/target/release/wasm2uplc"
 fi
 
-# --- compile to wasm, then lower to .flat ---
+# --- compile each TU to .o, then link with wasm-ld ---
 mkdir -p "$(dirname "$OUT")"
-if [ "$KEEP_WASM" = 1 ]; then
-    WASM_OUT=$(echo "$OUT" | sed 's/\.flat$/.wasm/')
+BUILD_TMP=$(mktemp -d -t uplccxx.XXXXXX)
+trap 'rm -rf "$BUILD_TMP"' EXIT INT TERM
+
+wasm_path_for() {
+    # $1 = output path; derive the .wasm path (foo.flat -> foo.wasm,
+    # foo.wasm -> foo.wasm, anything else -> foo.wasm appended).
+    case "$1" in
+        *.wasm) printf '%s' "$1" ;;
+        *.flat) printf '%s' "$1" | sed 's/\.flat$/.wasm/' ;;
+        *) printf '%s.wasm' "$1" ;;
+    esac
+}
+if [ "$WASM_ONLY" = 1 ] || [ "$KEEP_WASM" = 1 ]; then
+    WASM_OUT=$(wasm_path_for "$OUT")
+    mkdir -p "$(dirname "$WASM_OUT")"
 else
-    WASM_OUT=$(mktemp -t uplccxx.XXXXXX).wasm
+    WASM_OUT="$BUILD_TMP/out.wasm"
 fi
-echo "uplccxx: building $WASM_OUT (initial=max=${MEM_BYTES} bytes, $STD)" >&2
+
+GC_COMPILE=""
+GC_LINK=""
+if [ "$GC_SECTIONS" = 1 ]; then
+    GC_COMPILE="-ffunction-sections -fdata-sections"
+    GC_LINK="--gc-sections"
+fi
+
+echo "uplccxx: building $WASM_OUT (initial=max=${MEM_BYTES} bytes, C:$C_STD C++:$CXX_STD, $OPT)" >&2
 # shellcheck disable=SC2086
-"$CLANGXX_BIN" --target=wasm32 -O2 -std=$STD -fno-exceptions -fno-rtti \
-    -fno-threadsafe-statics -nostdlib -fno-builtin -w \
-    -I"$RT_INC" $INPUTS "$RT_SRC" \
-    -Wl,--no-entry -Wl,--export-memory \
-    -Wl,--export=doom_guest_init -Wl,--export=doom_guest_tick \
-    -Wl,--export=doom_guest_fb_ptr -Wl,--export=doom_guest_gametic \
-    -Wl,--initial-memory="$MEM_BYTES" -Wl,--max-memory="$MEM_BYTES" \
-    -Wl,-z,stack-size=65536 -Wl,--stack-first \
+OBJS=""
+IDX=0
+for src in $INPUTS; do
+    case "$src" in
+        *.o)
+            OBJS="$OBJS $src"; continue ;;
+    esac
+    IDX=$((IDX + 1))
+    obj="$BUILD_TMP/obj$IDX.o"
+    case "$src" in
+        *.c)
+            "$CLANG_BIN" --target=wasm32 $OPT -std=$C_STD -nostdlib -fno-builtin -w \
+                $GC_COMPILE -I"$RT_INC" $INCS $DEFS $CFLAGS_EXTRA \
+                -c "$src" -o "$obj" ;;
+        *.cpp|*.cc|*.cxx|*.C)
+            "$CLANGXX_BIN" --target=wasm32 $OPT -std=$CXX_STD \
+                -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+                -nostdlib -fno-builtin -w \
+                $GC_COMPILE -I"$RT_INC" $INCS $DEFS $CFLAGS_EXTRA \
+                -c "$src" -o "$obj" ;;
+        *)
+            echo "uplccxx: unsupported input (want .c/.cpp/.cc/.cxx/.o): $src" >&2
+            exit 2 ;;
+    esac
+    OBJS="$OBJS $obj"
+done
+
+if [ "$USE_RT" = 1 ]; then
+    # shellcheck disable=SC2086
+    "$CLANGXX_BIN" --target=wasm32 $OPT -std=$CXX_STD \
+        -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+        -nostdlib -fno-builtin -w \
+        $GC_COMPILE -I"$RT_INC" $INCS $DEFS $CFLAGS_EXTRA \
+        -c "$RT_SRC" -o "$BUILD_TMP/uplcxx_rt.o"
+    OBJS="$OBJS $BUILD_TMP/uplcxx_rt.o"
+fi
+
+EXPORT_ARGS=""
+if [ -n "$EXPORTS" ]; then
+    for sym in $EXPORTS; do
+        EXPORT_ARGS="$EXPORT_ARGS --export=$sym"
+    done
+else
+    EXPORT_ARGS="--export=doom_guest_init --export=doom_guest_tick --export=doom_guest_fb_ptr --export=doom_guest_gametic"
+fi
+
+# shellcheck disable=SC2086
+"$WASM_LD_BIN" --no-entry --export-memory $EXPORT_ARGS $GC_LINK \
+    --initial-memory="$MEM_BYTES" --max-memory="$MEM_BYTES" \
+    -z stack-size="$STACK_SIZE" --stack-first \
+    $LDFLAGS_EXTRA \
+    $OBJS \
     -o "$WASM_OUT"
-echo "uplccxx: lowering $WASM_OUT -> $OUT (--mem-size $MEM_BYTES)" >&2
-"$WASM2UPLC_BIN" "$WASM_OUT" -o "$OUT" --mem-size "$MEM_BYTES"
-if [ "$KEEP_WASM" != 1 ]; then rm -f "$WASM_OUT"; fi
-ls -l "$OUT" >&2
+
+FUNCTIONS="?"
+WASM_BYTES=$(wc -c < "$WASM_OUT" | tr -d ' ')
+FLAT_BYTES=0
+
+if [ "$WASM_ONLY" != 1 ]; then
+    echo "uplccxx: lowering $WASM_OUT -> $OUT (--mem-size $MEM_BYTES)" >&2
+    W2U_LOG=$("$WASM2UPLC_BIN" "$WASM_OUT" -o "$OUT" --mem-size "$MEM_BYTES" 2>&1)
+    printf '%s\n' "$W2U_LOG" >&2
+    FUNCTIONS=$(printf '%s\n' "$W2U_LOG" | sed -n 's/.*: \([0-9][0-9]*\) functions.*/\1/p' | head -1)
+    [ -n "$FUNCTIONS" ] || FUNCTIONS="?"
+    FLAT_BYTES=$(wc -c < "$OUT" | tr -d ' ')
+    ls -l "$OUT" >&2
+else
+    ls -l "$WASM_OUT" >&2
+fi
+
+if [ "$EMIT_STATS" = 1 ]; then
+    ELAPSED=$(( $(date +%s) - START_S ))
+    echo "uplccxx-stats: functions=$FUNCTIONS wasm_bytes=$WASM_BYTES flat_bytes=$FLAT_BYTES compile_time_s=$ELAPSED"
+fi
