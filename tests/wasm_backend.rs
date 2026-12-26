@@ -638,3 +638,74 @@ if (ex.net_tick(4, 5, 6) !== 0) throw new Error('net_tick not noop after init');
 "#,
     );
 }
+
+/// Regression: generic force of a delay held in a local (the uplcc
+/// `ifcont` early-return-guard pattern: `(force ifcont)` where
+/// `ifcont` is a delayed continuation passed as a value) must pass
+/// the delay's captures pointer (`obj + 16`). The generic-force
+/// emission used the closure offset (`tagged + 13` = obj + 16 for
+/// tag 3) for delays too (tag 5, so obj + 18), entering the delay
+/// body with a misaligned env; its first integer use of the capture
+/// then trapped `E_NOT_INT` (8). The non-tail path also passed
+/// `call_indirect(TY_DELAY, 0)` with table/type indices swapped
+/// (wasm-encoder takes `(table, type)`), which Node rejects at
+/// validation. Covers both the non-tail (`emit_force_val`) and
+/// tail (`emit_force_val_tail`) paths: the delay body adds 22 to
+/// its captured 20.
+fn generic_delay_force_module(tail: bool) -> IrModule {
+    let forced = IrExpr::Force {
+        expr: Box::new(local(1)),
+    };
+    let body = if tail {
+        forced
+    } else {
+        binary(Builtin::AddInteger, forced, IrExpr::Fixnum(0))
+    };
+    IrModule {
+        entry: 0,
+        constants: vec![],
+        functions: vec![
+            ir_func(
+                0,
+                FuncKind::Entry,
+                0,
+                2,
+                IrExpr::Let {
+                    local: 0,
+                    rhs: Box::new(IrExpr::Fixnum(20)),
+                    body: Box::new(IrExpr::Let {
+                        local: 1,
+                        rhs: Box::new(IrExpr::MakeDelay {
+                            func_id: 1,
+                            captures: vec![VarRef::Local(0)],
+                        }),
+                        body: Box::new(body),
+                        steps: 0,
+                    }),
+                    steps: 0,
+                },
+            ),
+            ir_func(
+                1,
+                FuncKind::Delay,
+                1,
+                1,
+                binary(
+                    Builtin::AddInteger,
+                    IrExpr::Var(VarRef::Env(0)),
+                    IrExpr::Fixnum(22),
+                ),
+            ),
+        ],
+    }
+}
+
+#[test]
+fn generic_delay_force_non_tail_carries_captures() {
+    assert_node_result(generic_delay_force_module(false), 42);
+}
+
+#[test]
+fn generic_delay_force_tail_carries_captures() {
+    assert_node_result(generic_delay_force_module(true), 42);
+}

@@ -954,7 +954,7 @@ impl<'a> FC<'a> {
         self.f.if_(BlockType::Result(ValType::I64));
         self.enter();
         self.f.local_get(dl);
-        self.f.i64_const(13);
+        self.f.i64_const(11);
         self.f.i64_add();
         self.f.local_get(dl);
         self.f.i64_const(-5);
@@ -966,7 +966,7 @@ impl<'a> FC<'a> {
             memory_index: 0,
         });
         self.f.i32_wrap_i64();
-        self.f.call_indirect(TY_DELAY, 0);
+        self.f.call_indirect(0, TY_DELAY);
         self.f.else_();
         self.f.local_get(dl);
         self.f.call(self.helpers.force_slow);
@@ -1018,7 +1018,7 @@ impl<'a> FC<'a> {
         self.f.if_(BlockType::Empty);
         self.enter();
         self.f.local_get(dl);
-        self.f.i64_const(13);
+        self.f.i64_const(11);
         self.f.i64_add();
         self.f.local_get(dl);
         self.f.i64_const(-5);
