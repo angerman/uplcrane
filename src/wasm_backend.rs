@@ -64,6 +64,10 @@
 
 use std::collections::HashMap;
 
+mod ranges;
+mod unbox;
+use ranges::IntRange;
+
 use wasm_encoder::{
     BlockType, ConstExpr, Elements, ExportKind, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
     MemoryType, Module, RefType, TableSection, TableType, TypeSection, ValType,
@@ -793,6 +797,8 @@ struct FC<'a> {
     const_vals: &'a [i64],
     /// current frame: IR LocalId -> wasm local
     locals: Vec<u32>,
+    /// A proven local holds a raw fixnum payload; every ABI use re-tags it.
+    local_ranges: Vec<Option<IntRange>>,
     /// wasm local holding current frame env ptr (param 0 normally)
     env_ptr_local: u32,
     temps: Vec<u32>,
@@ -931,6 +937,10 @@ impl<'a> FC<'a> {
             VarRef::Local(id) => {
                 let l = self.locals[id as usize];
                 self.f.local_get(l);
+                if self.local_ranges[id as usize].is_some() {
+                    self.f.i64_const(1);
+                    self.f.i64_shl();
+                }
             }
             VarRef::Env(i) => {
                 // Load capture i from the current frame's env array
@@ -1183,6 +1193,8 @@ impl<'a> FC<'a> {
     /// Inline only the tagged-integer fast path. The outlined helpers still
     /// own BigInt promotion and exact type errors; operands are evaluated once.
     fn emit_integer_fast(&mut self, builtin: Builtin, args: &[IrExpr], predicate: bool) -> EResult<()> {
+        if self.emit_known_integer(builtin, args, predicate)? { return Ok(()); }
+        let proven_fixnums = self.range(&args[0]).is_some() && self.range(&args[1]).is_some();
         let a = self.temp()?;
         let b = self.temp()?;
         self.emit_expr(&args[0], false)?;
@@ -1217,7 +1229,7 @@ impl<'a> FC<'a> {
             let r = self.temp()?;
             self.f.block(BlockType::Result(ValType::I64));
             self.enter();
-            self.cond_both_fix(a, b);
+            if proven_fixnums { self.f.i32_const(1); } else { self.cond_both_fix(a, b); }
             self.f.if_(BlockType::Empty);
             self.enter();
             if builtin == Builtin::MultiplyInteger {
@@ -1357,6 +1369,13 @@ impl<'a> FC<'a> {
         bump_g: u32,
         bump_end_g: u32,
     ) -> EResult<()> {
+        if self.emit_raw_builtin(builtin, arg_exprs)? {
+            self.f.i64_const(1);
+            self.f.i64_shl();
+            return Ok(());
+        }
+        if self.emit_raw_store(builtin, arg_exprs)? { return Ok(()); }
+        if self.emit_known_load64(builtin, arg_exprs)? { return Ok(()); }
         // wasm2uplc wraps signed words with ((x + 2^63) mod 2^64) - 2^63.
         // Every fixnum is already in range. Evaluate x once, and preserve
         // the ordinary arithmetic (including type errors) for other values.
@@ -1546,7 +1565,11 @@ impl<'a> FC<'a> {
                 let args: Vec<u32> = t.clone();
                 self.emit_fast_slow(id, &args, |s| s.cond_both_fix(a0, a1), |s| {
                     s.raw(a0);
+                    s.f.i32_wrap_i64();
+                    s.f.i64_extend_i32_s();
                     s.raw(a1);
+                    s.f.i32_wrap_i64();
+                    s.f.i64_extend_i32_s();
                     s.f.i64_mul();
                     s.f.i64_const(16);
                     s.f.i64_shr_s();
@@ -2104,10 +2127,7 @@ impl<'a> FC<'a> {
                 }
             }
             IrExpr::Let { local, rhs, body, .. } => {
-                self.emit_expr(rhs, false)?;
-                let l = self.locals[*local as usize];
-                self.f.local_set(l);
-                self.emit_expr(body, tail)?;
+                self.emit_let(*local, rhs, body, tail, false)?;
             }
             IrExpr::AddSteps { inner, .. } => self.emit_expr(inner, tail)?,
             IrExpr::Apply { func, arg } => {
@@ -2275,7 +2295,11 @@ impl<'a> FC<'a> {
                     ts.push(self.temp()?);
                 }
                 for (i, a) in args.iter().enumerate() {
-                    self.emit_expr(a, false)?;
+                    if self.local_ranges[i].is_some() {
+                        self.emit_raw_expr(a)?;
+                    } else {
+                        self.emit_expr(a, false)?;
+                    }
                     let l = ts[i];
                     self.f.local_set(l);
                 }
@@ -2804,6 +2828,9 @@ impl<'a> FC<'a> {
         self.f.i64_eq();
         self.f.if_(bt);
         self.enter();
+        let saved_ranges: Vec<_> = branch.field_locals.iter().map(|&local| {
+            (local, std::mem::replace(&mut self.local_ranges[local as usize], None))
+        }).collect();
         for (j, loc) in branch.field_locals.iter().enumerate() {
             let l = self.locals[*loc as usize];
             self.load64_at(o, 24 + j as i64 * 8);
@@ -2871,6 +2898,7 @@ impl<'a> FC<'a> {
         self.leave();
         self.f.end();
         self.leave();
+        for (local, old) in saved_ranges { self.local_ranges[local as usize] = old; }
         self.f.else_();
         if i + 1 < branches.len() {
             self.emit_inline_branches(o, tag_t, flen_t, branches, i + 1, tail)?;
@@ -6427,6 +6455,11 @@ fn builtin_slow_fn(ctx: SlowCtx) -> FB {
     cases.push((Builtin::LessThanInteger.builtin_id() as i64, slow_int_cmp));
     cases.push((Builtin::LessThanEqualsInteger.builtin_id() as i64, slow_int_cmp));
     cases.push((Builtin::ExpModInteger.builtin_id() as i64, slow_expmod));
+    for b in [Builtin::I32Add, Builtin::I32Sub, Builtin::I32Mul, Builtin::I32And,
+        Builtin::I32Or, Builtin::I32Xor, Builtin::I32Shl, Builtin::I32ShrU,
+        Builtin::I32Sar, Builtin::FixedMul16] {
+        cases.push((b.builtin_id() as i64, slow_i32));
+    }
     cases.push((Builtin::I32DivS.builtin_id() as i64, slow_i32div));
     cases.push((Builtin::I32DivU.builtin_id() as i64, slow_i32div));
     cases.push((Builtin::I32RemS.builtin_id() as i64, slow_i32div));
@@ -7159,6 +7192,42 @@ fn slow_expmod(sb: &mut SB) {
     sb.f.local_set(one);
     let r = sb.from_mag_call(one, resbuf, res_n);
     sb.f.local_get(r);
+}
+
+/// The fixnum fast path must also accept boxed integers that fit i64 and
+/// reject non-integers through the same conversion as division and memory.
+fn slow_i32(sb: &mut SB) {
+    let x = sb.to_i64(1);
+    let y = sb.to_i64(2);
+    let ops = [Builtin::I32Add, Builtin::I32Sub, Builtin::I32Mul, Builtin::I32And,
+        Builtin::I32Or, Builtin::I32Xor, Builtin::I32Shl, Builtin::I32ShrU,
+        Builtin::I32Sar, Builtin::FixedMul16];
+    for b in ops {
+        sb.f.local_get(0); sb.f.i64_const(b.builtin_id() as i64); sb.f.i64_eq();
+        sb.f.if_(BlockType::Result(ValType::I64));
+        sb.f.local_get(x); sb.f.i32_wrap_i64();
+        if b == Builtin::FixedMul16 { sb.f.i64_extend_i32_s(); }
+        sb.f.local_get(y); sb.f.i32_wrap_i64();
+        match b {
+            Builtin::I32Add => { sb.f.i32_add(); }
+            Builtin::I32Sub => { sb.f.i32_sub(); }
+            Builtin::I32Mul => { sb.f.i32_mul(); }
+            Builtin::I32And => { sb.f.i32_and(); }
+            Builtin::I32Or => { sb.f.i32_or(); }
+            Builtin::I32Xor => { sb.f.i32_xor(); }
+            Builtin::I32Shl => { sb.f.i32_shl(); }
+            Builtin::I32ShrU => { sb.f.i32_shr_u(); }
+            Builtin::I32Sar => { sb.f.i32_shr_s(); }
+            _ => {
+                sb.f.i64_extend_i32_s(); sb.f.i64_mul();
+                sb.f.i64_const(16); sb.f.i64_shr_s(); sb.f.i32_wrap_i64();
+            }
+        }
+        sb.f.i64_extend_i32_s(); sb.f.i64_const(1); sb.f.i64_shl();
+        sb.f.else_();
+    }
+    sb.trap(E_UNSUPPORTED);
+    for _ in ops { sb.f.end(); }
 }
 
 fn slow_i32div(sb: &mut SB) {
@@ -10231,15 +10300,13 @@ fn slow_mem_load(sb: &mut SB) {
     sb.f.end();
     sb.f.local_set(width);
     let ok = sb.temp();
+    // Subtract the small width from the limit, never add it to an
+    // arbitrary i64 address (which could overflow before the bounds check).
     sb.f.local_get(addr);
-    sb.f.i64_const(0);
-    sb.f.i64_ge_s();
-    sb.f.local_get(addr);
-    sb.f.local_get(width);
-    sb.f.i64_add();
     sb.f.i64_const(sb.ctx.guest_mem as i64);
-    sb.f.i64_le_s();
-    sb.f.i32_and();
+    sb.f.local_get(width);
+    sb.f.i64_sub();
+    sb.f.i64_le_u();
     sb.f.i64_extend_i32_u();
     sb.f.local_set(ok);
     sb.f.local_get(ok);
@@ -10337,15 +10404,13 @@ fn slow_mem_store(sb: &mut SB) {
     sb.f.end();
     sb.f.local_set(width);
     let ok = sb.temp();
+    // Subtract the small width from the limit, never add it to an
+    // arbitrary i64 address (which could overflow before the bounds check).
     sb.f.local_get(addr);
-    sb.f.i64_const(0);
-    sb.f.i64_ge_s();
-    sb.f.local_get(addr);
-    sb.f.local_get(width);
-    sb.f.i64_add();
     sb.f.i64_const(sb.ctx.guest_mem as i64);
-    sb.f.i64_le_s();
-    sb.f.i32_and();
+    sb.f.local_get(width);
+    sb.f.i64_sub();
+    sb.f.i64_le_u();
     sb.f.i64_extend_i32_u();
     sb.f.local_set(ok);
     sb.f.local_get(ok);
@@ -10894,6 +10959,7 @@ fn emit_user_func_sized(
         helpers,
         const_vals,
         locals,
+        local_ranges: vec![None; func.num_locals as usize],
         env_ptr_local: 0,
         temps,
         temp_sp: 0,
@@ -10907,7 +10973,37 @@ fn emit_user_func_sized(
         outline_builtins: true,
     };
     match func.kind {
-        FuncKind::Loop(_) => {
+        FuncKind::Loop(arity) => {
+            let invariants = ranges::loop_invariants(func, arity, const_vals);
+            if invariants.iter().any(Option::is_some) {
+                // Failed entry guards branch to the boxed loop below. Do not
+                // mutate parameters until all guards pass: unused non-integer
+                // arguments and BigInt entries are legal on the original path.
+                fc.f.block(BlockType::Empty); fc.enter();
+                for (i, range) in invariants.iter().enumerate() {
+                    if let Some(range) = range {
+                        let p = fc.loop_params[i];
+                        fc.f.local_get(p); fc.f.i64_const(1); fc.f.i64_and();
+                        fc.f.i64_const(0); fc.f.i64_ne(); fc.f.br_if(0);
+                        fc.raw(p); fc.f.i64_const(range.lo); fc.f.i64_lt_s(); fc.f.br_if(0);
+                        fc.raw(p); fc.f.i64_const(range.hi); fc.f.i64_gt_s(); fc.f.br_if(0);
+                    }
+                }
+                for (i, range) in invariants.iter().enumerate() {
+                    if range.is_some() {
+                        let p = fc.loop_params[i];
+                        fc.raw(p); fc.f.local_set(p);
+                        fc.local_ranges[i] = *range;
+                    }
+                }
+                fc.f.loop_(BlockType::Empty); fc.enter();
+                fc.loop_open = Some(fc.open);
+                fc.emit_expr(&func.body, true)?;
+                fc.f.end(); fc.leave();
+                fc.f.unreachable();
+                fc.f.end(); fc.leave();
+                fc.local_ranges.fill(None);
+            }
             fc.f.loop_(BlockType::Empty);
             fc.open += 1;
             fc.loop_open = Some(fc.open);
@@ -10916,6 +11012,7 @@ fn emit_user_func_sized(
             // reached through continuation targets.
             fc.emit_expr(&func.body, true)?;
             fc.f.end();
+            fc.leave();
             fc.f.unreachable();
         }
         _ => {
@@ -11378,6 +11475,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
             f: FB::new(vec![(32, ValType::I64)]), ir, plan: &plan,
             alias: &plan.alias, helpers, const_vals: &const_vals,
             locals: (0..arity).collect(), env_ptr_local: 0,
+            local_ranges: vec![None; arity as usize],
             temps: (arity..arity + 32).collect(), temp_sp: 0, temp_max: 0, measure_temps: false,
             open: 0, loop_open: None, loop_params: vec![], cur_func: u32::MAX,
             guest_mem: GUEST_MEM_SIZE,

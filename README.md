@@ -120,3 +120,26 @@ Inspect AST / CCIR / Cranelift CLIF IR:
 ```bash
 cargo run --offline --release -p uplcrane -- inspect examples/gauss_circle_4000.uplc
 ```
+
+## WebAssembly emission and profiling
+
+With `wasm-backend`, compile a Flat program to the self-contained guest module:
+
+```bash
+cargo run --release --features wasm-backend --example emit_wasm -- INPUT.flat OUTPUT.wasm --timings
+```
+
+`--timings` enables compiler phase timings. The standard WASM `name` section maps
+V8 profiles to canonical IR IDs (`loop_1769_a1`, `clo_16642_p0`), exact helper names,
+and shared builtins. Ordinary Flat lowering retains numeric parameter slots and
+arity, not source binder names. Inspect selected profile IDs with:
+
+```bash
+cargo run --release --example inspect_ir -- INPUT.flat 1769 16642
+```
+
+The backend keeps proven integer intermediates in raw i64 locals and guards
+eligible loop parameters once before the loop. Every backedge must preserve the
+proven range; other entries use the boxed loop. Calls and captures retain the
+original tagged ABI. Guest-memory checks remain explicit because the runtime
+arena shares the same WebAssembly memory.
