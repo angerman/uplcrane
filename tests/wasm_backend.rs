@@ -709,3 +709,298 @@ fn generic_delay_force_non_tail_carries_captures() {
 fn generic_delay_force_tail_carries_captures() {
     assert_node_result(generic_delay_force_module(true), 42);
 }
+
+/// Decode actual guest values independently of its comparison helpers. A batch
+/// keeps Node startup out of the many boundary combinations and asserts traps
+/// as well as last_error (a returned error sentinel does not count as a trap).
+fn assert_node_boundary_cases(cases: Vec<(IrModule, String)>) {
+    let mut input = Vec::new();
+    for (ir, expected) in cases {
+        let wasm = uplcrane::compile_ir_to_wasm(&ir).expect("compile boundary case");
+        input.extend_from_slice(&(wasm.len() as u32).to_le_bytes());
+        input.extend_from_slice(&wasm);
+        input.extend_from_slice(&(expected.len() as u32).to_le_bytes());
+        input.extend_from_slice(expected.as_bytes());
+    }
+    let script = r#"
+const data = require('node:fs').readFileSync(0);
+let off = 0, count = 0;
+while (off < data.length) {
+  const n = data.readUInt32LE(off); off += 4;
+  const ex = new WebAssembly.Instance(new WebAssembly.Module(data.subarray(off, off+n)), {}).exports;
+  off += n;
+  const m = data.readUInt32LE(off); off += 4;
+  const expected = data.subarray(off, off+m).toString(); off += m;
+  let actual;
+  try {
+    const v = ex.run_entry();
+    if ((v & 1n) === 0n) actual = String(v >> 1n);
+    else if (v === 9n || v === 17n) actual = String(v === 17n);
+    else if (v === 1n) actual = 'unit';
+    else if ((v & 7n) === 7n) {
+      const mem = new DataView(ex.memory.buffer), p = Number(v - 7n);
+      if (mem.getBigInt64(p, true) !== 4n) throw Error('not bigint');
+      let mag = 0n;
+      const len = Number(mem.getBigInt64(p+16, true));
+      for (let i = len-1; i >= 0; --i) mag = (mag << 32n) | BigInt(mem.getUint32(p+24+4*i, true));
+      actual = String(mag * mem.getBigInt64(p+8, true));
+    } else throw Error('unexpected value '+v);
+    if (ex.last_error() !== 0) throw Error('nontrapping error '+ex.last_error());
+  } catch (e) {
+    if (!(e instanceof WebAssembly.RuntimeError)) throw e;
+    actual = 'trap:'+ex.last_error();
+  }
+  if (actual !== expected) throw Error(`case ${count}: ${actual} != ${expected}`);
+  count++;
+}
+"#;
+    let mut child = Command::new("node").args(["-e", script])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node required");
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if child.try_wait().unwrap().is_some() { break; }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("boundary batch timeout: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn boundary_module(body: IrExpr, constants: Vec<uplcrane::Constant>) -> IrModule {
+    IrModule { entry: 0, constants,
+        functions: vec![ir_func(0, FuncKind::Entry, 0, 0, body)] }
+}
+
+#[test]
+fn arithmetic_and_comparison_boundaries_match_bigint_oracle() {
+    use num_bigint::BigInt;
+    use uplcrane::Constant;
+    let values: Vec<BigInt> = [i64::MIN, -(1i64 << 62)-1, -(1i64 << 62),
+        -(1i64 << 62)+1, -2, -1, 0, 1, 2, (1i64 << 62)-2, (1i64 << 62)-1,
+        1i64 << 62, i64::MAX].into_iter().map(BigInt::from).collect();
+    let mut cases = Vec::new();
+    for a in &values {
+        for b in &values {
+            let constants = vec![Constant::Integer(a.clone()), Constant::Integer(b.clone())];
+            for (op, expected) in [(Builtin::AddInteger, a+b),
+                (Builtin::SubtractInteger, a-b), (Builtin::MultiplyInteger, a*b)] {
+                cases.push((boundary_module(binary(op, IrExpr::Const(0), IrExpr::Const(1)),
+                    constants.clone()), expected.to_string()));
+            }
+            for (op, expected) in [(Builtin::EqualsInteger, a==b),
+                (Builtin::LessThanInteger, a<b), (Builtin::LessThanEqualsInteger, a<=b)] {
+                let cmp = binary(op, IrExpr::Const(0), IrExpr::Const(1));
+                cases.push((boundary_module(cmp.clone(), constants.clone()), expected.to_string()));
+                cases.push((boundary_module(IrExpr::IfThenElse {
+                    cond: Box::new(cmp), then_branch: Box::new(IrExpr::Fixnum(11)),
+                    else_branch: Box::new(IrExpr::Fixnum(22)), steps: 0,
+                }, constants.clone()), if expected { "11" } else { "22" }.into()));
+            }
+        }
+    }
+    assert_node_boundary_cases(cases);
+}
+
+#[test]
+fn arithmetic_and_conditions_preserve_exact_type_traps() {
+    let mut cases = Vec::new();
+    for bad in [IrExpr::Bool(false), IrExpr::Bool(true), IrExpr::Unit,
+        IrExpr::MakeClosure { func_id: 1, captures: vec![] }] {
+        for op in [Builtin::AddInteger, Builtin::SubtractInteger, Builtin::MultiplyInteger,
+            Builtin::EqualsInteger, Builtin::LessThanInteger, Builtin::LessThanEqualsInteger] {
+            for (a,b) in [(bad.clone(), IrExpr::Fixnum(0)), (IrExpr::Fixnum(0), bad.clone())] {
+                let expr = binary(op, a, b);
+                for body in [expr.clone(), IrExpr::IfThenElse {
+                    cond: Box::new(expr), then_branch: Box::new(IrExpr::Error),
+                    else_branch: Box::new(IrExpr::Error), steps: 0 }] {
+                    let mut ir = boundary_module(body, vec![]);
+                    ir.functions.push(ir_func(1, FuncKind::Closure, 0, 1, local(0)));
+                    cases.push((ir, "trap:8".into()));
+                }
+            }
+        }
+    }
+    for (cond, expected) in [(IrExpr::Fixnum(0), "trap:2"), (IrExpr::Fixnum(1), "trap:2"),
+        (IrExpr::Unit, "trap:2"), (IrExpr::Bool(false), "22"), (IrExpr::Bool(true), "11")] {
+        cases.push((boundary_module(IrExpr::IfThenElse { cond: Box::new(cond),
+            then_branch: Box::new(IrExpr::Fixnum(11)), else_branch: Box::new(IrExpr::Fixnum(22)),
+            steps: 0 }, vec![]), expected.into()));
+    }
+    assert_node_boundary_cases(cases);
+}
+
+#[test]
+fn memory_fast_paths_keep_guest_bounds_and_word_signedness() {
+    let guest = uplcrane::wasm_backend::GUEST_MEM_SIZE as i64;
+    let mut cases = Vec::new();
+    for (store, signed, unsigned, width) in [
+        (Builtin::MemStore8, Builtin::MemLoadI8, Builtin::MemLoadU8, 1),
+        (Builtin::MemStore16, Builtin::MemLoadI16, Builtin::MemLoadU16, 2),
+        (Builtin::MemStore32, Builtin::MemLoadI32, Builtin::MemLoadU32, 4)] {
+        for addr in [-1, guest-width+1, guest, 1i64 << 32] {
+            for load in [signed, unsigned] {
+                cases.push((boundary_module(IrExpr::SaturatedBuiltin {
+                    builtin: load, args: vec![IrExpr::Fixnum(addr)], steps: 0,
+                }, vec![]), "trap:4".into()));
+            }
+            cases.push((boundary_module(binary(store, IrExpr::Fixnum(addr), IrExpr::Fixnum(0)),
+                vec![]), "trap:4".into()));
+        }
+        for addr in [0, 3, guest-width] {
+            for (load, expected) in [(signed, -1), (unsigned, (1i64 << (width*8))-1)] {
+                // Deliberately use a value wider than the stored word.
+                let body = IrExpr::Let { local: 0,
+                    rhs: Box::new(binary(store, IrExpr::Fixnum(addr), IrExpr::Fixnum((1i64 << 40)-1))),
+                    body: Box::new(IrExpr::SaturatedBuiltin { builtin: load,
+                        args: vec![IrExpr::Fixnum(addr)], steps: 0 }), steps: 0 };
+                let mut ir = boundary_module(body, vec![]);
+                ir.functions[0].num_locals = 1;
+                cases.push((ir, expected.to_string()));
+            }
+        }
+        cases.push((boundary_module(IrExpr::SaturatedBuiltin { builtin: unsigned,
+            args: vec![IrExpr::Bool(true)], steps: 0 }, vec![]), "trap:8".into()));
+        cases.push((boundary_module(binary(store, IrExpr::Fixnum(0), IrExpr::Unit), vec![]),
+            "trap:8".into()));
+    }
+    for (op, a, b, expected) in [
+        (Builtin::I32Add, i32::MAX as i64, 1, i32::MIN as i64),
+        (Builtin::I32Add, i32::MIN as i64, -1, i32::MAX as i64),
+        (Builtin::I32And, -1, 0x80000000, i32::MIN as i64),
+        (Builtin::I32And, 0x1ffffffff, 0x12345678, 0x12345678)] {
+        cases.push((boundary_module(binary(op, IrExpr::Fixnum(a), IrExpr::Fixnum(b)), vec![]),
+            expected.to_string()));
+    }
+    assert_node_boundary_cases(cases);
+}
+
+#[test]
+fn fused_conditions_evaluate_operands_once_left_to_right() {
+    let load = || IrExpr::SaturatedBuiltin { builtin: Builtin::MemLoadU32,
+        args: vec![IrExpr::Fixnum(0)], steps: 0 };
+    let operand = |slot, digit| IrExpr::Let { local: slot,
+        rhs: Box::new(binary(Builtin::MemStore32, IrExpr::Fixnum(0),
+            binary(Builtin::AddInteger,
+                binary(Builtin::MultiplyInteger, load(), IrExpr::Fixnum(10)), IrExpr::Fixnum(digit)))),
+        body: Box::new(load()), steps: 0 };
+    for op in [Builtin::EqualsInteger, Builtin::LessThanInteger, Builtin::LessThanEqualsInteger] {
+        let branch = IrExpr::IfThenElse {
+            cond: Box::new(binary(op, operand(0, 1), operand(1, 2))),
+            then_branch: Box::new(load()), else_branch: Box::new(load()), steps: 0 };
+        let mut ir = boundary_module(branch, vec![]);
+        ir.functions[0].num_locals = 2;
+        assert_node_result(ir, 12);
+    }
+}
+
+#[test]
+fn deeply_nested_integer_paths_measure_all_temporaries() {
+    // Recursive IR emission needs more than the test runner's small stack.
+    // Keep the full depth: this must exceed the old 384-temporary limit.
+    std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(|| {
+        let mut body = IrExpr::Fixnum(0);
+        for _ in 0..300 {
+            body = binary(Builtin::AddInteger, IrExpr::Fixnum(1), body);
+        }
+        assert_node_result(boundary_module(body, vec![]), 300);
+    }).unwrap().join().unwrap();
+}
+
+#[test]
+fn closure_bindings_captures_and_escaping_results_keep_their_environments() {
+    fn bind(local: u32, rhs: IrExpr, body: IrExpr) -> IrExpr {
+        IrExpr::Let { local, rhs: Box::new(rhs), body: Box::new(body), steps: 0 }
+    }
+    fn apply(func: IrExpr, arg: IrExpr) -> IrExpr {
+        IrExpr::Apply { func: Box::new(func), arg: Box::new(arg) }
+    }
+    let closure = |func_id, captures| IrExpr::MakeClosure { func_id, captures };
+    for tail in [false, true] {
+        let mut result = apply(local(1), IrExpr::Fixnum(2));
+        if !tail { result = binary(Builtin::AddInteger, result, IrExpr::Fixnum(0)); }
+        let body = bind(0, closure(1, vec![]),
+            bind(1, closure(2, vec![VarRef::Local(0)]), result));
+        let ir = IrModule { entry: 0, constants: vec![], functions: vec![
+            ir_func(0, FuncKind::Entry, 0, 2, body),
+            ir_func(1, FuncKind::Closure, 0, 1, binary(Builtin::AddInteger, local(0), IrExpr::Fixnum(40))),
+            ir_func(2, FuncKind::Closure, 1, 2,
+                bind(1, IrExpr::Var(VarRef::Env(0)), apply(local(1), local(0)))),
+        ] };
+        assert_node_result(ir, 42);
+    }
+    // The first apply returns an escaping closure capturing its argument.
+    // A direct call must preserve allocation and the enclosing reclaim rule.
+    let body = bind(0, closure(1, vec![]),
+        bind(1, apply(local(0), IrExpr::Fixnum(40)), apply(local(1), IrExpr::Fixnum(2))));
+    assert_node_result(IrModule { entry: 0, constants: vec![], functions: vec![
+        ir_func(0, FuncKind::Entry, 0, 2, body),
+        ir_func(1, FuncKind::Closure, 0, 1, closure(2, vec![VarRef::Local(0)])),
+        ir_func(2, FuncKind::Closure, 1, 1,
+            binary(Builtin::AddInteger, IrExpr::Var(VarRef::Env(0)), local(0))),
+    ] }, 42);
+    // The same canonical body receives different closure identities. Its env
+    // slot must stay dynamic, even when both construction sites are known.
+    let body = bind(0, closure(1, vec![]), bind(1, closure(2, vec![]),
+        bind(2, closure(3, vec![VarRef::Local(0)]), bind(3, closure(4, vec![VarRef::Local(1)]),
+            binary(Builtin::AddInteger, apply(local(2), IrExpr::Fixnum(2)), apply(local(3), IrExpr::Fixnum(3)))))));
+    assert_node_result(IrModule { entry: 0, constants: vec![], functions: vec![
+        ir_func(0, FuncKind::Entry, 0, 4, body),
+        ir_func(1, FuncKind::Closure, 0, 1, binary(Builtin::AddInteger, local(0), IrExpr::Fixnum(10))),
+        ir_func(2, FuncKind::Closure, 0, 1, binary(Builtin::AddInteger, local(0), IrExpr::Fixnum(20))),
+        ir_func(3, FuncKind::Closure, 1, 1, apply(IrExpr::Var(VarRef::Env(0)), local(0))),
+        // Identical bodies alias to one emitted function. Both construction
+        // sites must participate in the capture proof before specializing it.
+        ir_func(4, FuncKind::Closure, 1, 1, apply(IrExpr::Var(VarRef::Env(0)), local(0))),
+    ] }, 35);
+}
+
+#[test]
+fn closure_identity_propagates_through_delay_captures_without_changing_force_abi() {
+    let body = IrExpr::Let { local: 0,
+        rhs: Box::new(IrExpr::MakeClosure { func_id: 1, captures: vec![] }),
+        body: Box::new(IrExpr::Apply {
+            func: Box::new(IrExpr::MakeClosure { func_id: 2, captures: vec![VarRef::Local(0)] }),
+            arg: Box::new(IrExpr::Unit),
+        }), steps: 0 };
+    assert_node_result(IrModule { entry: 0, constants: vec![], functions: vec![
+        ir_func(0, FuncKind::Entry, 0, 1, body),
+        ir_func(1, FuncKind::Closure, 0, 1, binary(Builtin::AddInteger, local(0), IrExpr::Fixnum(40))),
+        ir_func(2, FuncKind::Closure, 1, 1, IrExpr::Force {
+            expr: Box::new(IrExpr::MakeDelay { func_id: 3, captures: vec![VarRef::Env(0)] }) }),
+        ir_func(3, FuncKind::Delay, 1, 0, IrExpr::Apply {
+            func: Box::new(IrExpr::Var(VarRef::Env(0))), arg: Box::new(IrExpr::Fixnum(2)) }),
+    ] }, 42);
+}
+
+#[test]
+fn proven_curry_results_preserve_factory_effects_traps_and_excess_arguments() {
+    fn apply(f: IrExpr, a: IrExpr) -> IrExpr {
+        IrExpr::Apply { func: Box::new(f), arg: Box::new(a) }
+    }
+    let factory = |rhs: IrExpr| IrExpr::Let { local: 1, rhs: Box::new(rhs),
+        body: Box::new(IrExpr::MakeClosure { func_id: 2, captures: vec![VarRef::Local(0)] }), steps: 0 };
+    let run = |body, rhs| IrModule { entry: 0, constants: vec![], functions: vec![
+        ir_func(0, FuncKind::Entry, 0, 0, body),
+        ir_func(1, FuncKind::Closure, 0, 2, factory(rhs)),
+        ir_func(2, FuncKind::Closure, 1, 1,
+            binary(Builtin::AddInteger, IrExpr::Var(VarRef::Env(0)), local(0))),
+    ] };
+    let f = || IrExpr::MakeClosure { func_id: 1, captures: vec![] };
+    let load = IrExpr::SaturatedBuiltin { builtin: Builtin::MemLoadU32,
+        args: vec![IrExpr::Fixnum(0)], steps: 0 };
+    let effects = run(apply(apply(f(), IrExpr::Fixnum(21)), load),
+        binary(Builtin::MemStore32, IrExpr::Fixnum(0), local(0)));
+    // The outer argument Error must not execute before the factory traps.
+    let trap = run(apply(apply(f(), IrExpr::Bool(true)), IrExpr::Error),
+        binary(Builtin::AddInteger, local(0), IrExpr::Fixnum(1)));
+    let excess = run(apply(apply(apply(f(), IrExpr::Fixnum(20)), IrExpr::Fixnum(22)), IrExpr::Unit),
+        IrExpr::Unit);
+    assert_node_boundary_cases(vec![(effects, "42".into()), (trap, "trap:8".into()),
+        (excess, "trap:2".into())]);
+}

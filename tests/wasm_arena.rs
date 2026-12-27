@@ -351,3 +351,29 @@ fn scalar_call_temporaries_do_not_accumulate_across_loop_iterations() {
         "assert(x.run_entry() === 84n, 'loop result'); assert(x.memory.buffer.byteLength < 128 * 1024 * 1024, `temporary arena grew to ${x.memory.buffer.byteLength}`);",
     );
 }
+
+#[test]
+fn direct_call_reclaims_temporaries_when_returning_a_fresh_argument() {
+    // The argument closure is younger than the outer apply checkpoint but
+    // older than the callee's temporary bytestring. Only the post-argument
+    // checkpoint can release the bytestring while preserving that closure.
+    let body = IrExpr::IfThenElse {
+        cond: Box::new(builtin(Builtin::EqualsInteger, vec![var(0), IrExpr::Fixnum(0)])),
+        then_branch: Box::new(IrExpr::Fixnum(42)),
+        else_branch: Box::new(bind(1, closure(2, vec![]),
+            bind(2, apply(var(1), closure(3, vec![VarRef::Local(0)])),
+                bind(3, apply(var(2), IrExpr::Unit), IrExpr::LoopContinue {
+                    args: vec![builtin(Builtin::SubtractInteger, vec![var(3), IrExpr::Fixnum(1)])],
+                    steps: 0,
+                })))), steps: 0,
+    };
+    let ir = IrModule { entry: 0, constants: vec![], functions: vec![
+        func(0, FuncKind::Entry, 0, 0, IrExpr::CallLoop { func_id: 1,
+            env_captures: vec![], self_call: false, args: vec![IrExpr::Fixnum(20_000)], steps: 0 }),
+        func(1, FuncKind::Loop(1), 0, 4, body),
+        func(2, FuncKind::Closure, 0, 2, bind(1,
+            builtin(Builtin::ReplicateByte, vec![IrExpr::Fixnum(8192), IrExpr::Fixnum(0)]), var(0))),
+        func(3, FuncKind::Closure, 1, 1, IrExpr::Var(VarRef::Env(0))),
+    ] };
+    run(ir, "assert(x.run_entry() === 84n, 'returned argument lost its capture'); assert(x.memory.buffer.byteLength < 128 * 1024 * 1024, `callee temporaries retained: ${x.memory.buffer.byteLength}`);");
+}

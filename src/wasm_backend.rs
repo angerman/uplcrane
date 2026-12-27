@@ -798,6 +798,7 @@ struct FC<'a> {
     temps: Vec<u32>,
     temp_sp: usize,
     temp_max: usize,
+    measure_temps: bool,
     open: u32,
     loop_open: Option<u32>,
     loop_params: Vec<u32>,
@@ -854,7 +855,13 @@ impl<'a> FC<'a> {
     }
     fn temp(&mut self) -> EResult<u32> {
         if self.temp_sp >= self.temps.len() {
-            return err("wasm backend: temp pool exhausted");
+            if !self.measure_temps {
+                return err("wasm backend: temp pool exhausted");
+            }
+            // This sizing pass is discarded, so its declared-local count need
+            // not grow. The second pass declares exactly the measured count.
+            let next = self.temps.last().copied().expect("nonempty sizing pool") + 1;
+            self.temps.push(next);
         }
         let t = self.temps[self.temp_sp];
         self.temp_sp += 1;
@@ -1173,6 +1180,176 @@ impl<'a> FC<'a> {
         self.leave();
     }
 
+    /// Inline only the tagged-integer fast path. The outlined helpers still
+    /// own BigInt promotion and exact type errors; operands are evaluated once.
+    fn emit_integer_fast(&mut self, builtin: Builtin, args: &[IrExpr], predicate: bool) -> EResult<()> {
+        let a = self.temp()?;
+        let b = self.temp()?;
+        self.emit_expr(&args[0], false)?;
+        self.f.local_set(a);
+        self.emit_expr(&args[1], false)?;
+        self.f.local_set(b);
+        let compare = matches!(builtin, Builtin::EqualsInteger | Builtin::LessThanInteger | Builtin::LessThanEqualsInteger);
+        if compare {
+            self.cond_both_fix(a, b);
+            self.f.if_(BlockType::Result(ValType::I32));
+            self.enter();
+            self.f.local_get(a);
+            self.f.local_get(b);
+            self.emit_compare_op(builtin);
+            self.f.else_();
+            self.f.local_get(a);
+            self.f.local_get(b);
+            self.f.call(self.helpers.cmp_int);
+            self.f.i64_const(0);
+            self.emit_compare_op(builtin);
+            self.f.end();
+            self.leave();
+            if !predicate {
+                // false=9, true=17; the comparison result is exactly 0 or 1.
+                self.f.i64_extend_i32_u();
+                self.f.i64_const(3);
+                self.f.i64_shl();
+                self.f.i64_const(VAL_FALSE as i64);
+                self.f.i64_add();
+            }
+        } else {
+            let r = self.temp()?;
+            self.f.block(BlockType::Result(ValType::I64));
+            self.enter();
+            self.cond_both_fix(a, b);
+            self.f.if_(BlockType::Empty);
+            self.enter();
+            if builtin == Builtin::MultiplyInteger {
+                // Multiplying decoded a by encoded b yields an encoded product.
+                // Exclude 0 and -1 before the inverse division overflow check:
+                // division by zero and MIN / -1 must never reach WASM div_s.
+                self.raw(a);
+                self.f.i64_const(0);
+                self.f.i64_eq();
+                self.f.if_(BlockType::Empty);
+                self.enter();
+                self.f.i64_const(0);
+                self.f.br(2);
+                self.f.end();
+                self.leave();
+                self.raw(a);
+                self.f.i64_const(-1);
+                self.f.i64_eq();
+                self.f.if_(BlockType::Empty);
+                self.enter();
+                self.f.local_get(b);
+                self.f.i64_const(i64::MIN);
+                self.f.i64_ne();
+                self.f.if_(BlockType::Empty);
+                self.enter();
+                self.f.i64_const(0);
+                self.f.local_get(b);
+                self.f.i64_sub();
+                self.f.br(3);
+                self.f.end();
+                self.leave();
+                self.f.else_();
+                self.raw(a);
+                self.f.local_get(b);
+                self.f.i64_mul();
+                self.f.local_set(r);
+                self.f.local_get(r);
+                self.raw(a);
+                self.f.i64_div_s();
+                self.f.local_get(b);
+                self.f.i64_eq();
+                self.f.if_(BlockType::Empty);
+                self.enter();
+                self.f.local_get(r);
+                self.f.br(3);
+                self.f.end();
+                self.leave();
+                self.f.end();
+                self.leave();
+            } else {
+                self.f.local_get(a);
+                self.f.local_get(b);
+                if builtin == Builtin::AddInteger { self.f.i64_add(); } else { self.f.i64_sub(); }
+                self.f.local_set(r);
+                self.f.local_get(a);
+                self.f.local_get(if builtin == Builtin::AddInteger { r } else { b });
+                self.f.i64_xor();
+                self.f.local_get(if builtin == Builtin::AddInteger { b } else { a });
+                self.f.local_get(r);
+                self.f.i64_xor();
+                self.f.i64_and();
+                self.f.i64_const(0);
+                self.f.i64_ge_s();
+                self.f.if_(BlockType::Empty);
+                self.enter();
+                self.f.local_get(r);
+                self.f.br(2);
+                self.f.end();
+                self.leave();
+            }
+            self.f.end();
+            self.leave();
+            self.f.local_get(a);
+            self.f.local_get(b);
+            self.f.call(match builtin {
+                Builtin::AddInteger => self.helpers.add_int,
+                Builtin::SubtractInteger => self.helpers.sub_int,
+                _ => self.helpers.mul_int,
+            });
+            self.f.end();
+            self.leave();
+            self.temp_release(1);
+        }
+        self.temp_release(2);
+        Ok(())
+    }
+
+    fn emit_compare_op(&mut self, builtin: Builtin) {
+        match builtin {
+            Builtin::EqualsInteger => self.f.i64_eq(),
+            Builtin::LessThanInteger => self.f.i64_lt_s(),
+            Builtin::LessThanEqualsInteger => self.f.i64_le_s(),
+            _ => unreachable!("not an integer comparison"),
+        };
+    }
+
+    /// Produce an i32 branch predicate, without allocating/re-unboxing a Bool
+    /// for integer comparisons. Other conditions accept exactly the two Bools.
+    fn emit_condition(&mut self, cond: &IrExpr) -> EResult<()> {
+        if let IrExpr::AddSteps { inner, .. } = cond {
+            return self.emit_condition(inner);
+        }
+        if let IrExpr::SaturatedBuiltin { builtin, args, .. } = cond
+            && matches!(builtin, Builtin::EqualsInteger | Builtin::LessThanInteger | Builtin::LessThanEqualsInteger)
+            && args.len() == 2 {
+            return self.emit_integer_fast(*builtin, args, true);
+        }
+        self.emit_expr(cond, false)?;
+        let v = self.temp()?;
+        self.f.local_set(v);
+        self.f.local_get(v);
+        self.f.i64_const(VAL_TRUE as i64);
+        self.f.i64_eq();
+        self.f.local_get(v);
+        self.f.i64_const(VAL_FALSE as i64);
+        self.f.i64_eq();
+        self.f.i32_or();
+        self.f.if_(BlockType::Result(ValType::I32));
+        self.enter();
+        self.f.local_get(v);
+        self.f.i64_const(VAL_TRUE as i64);
+        self.f.i64_eq();
+        self.f.else_();
+        self.trap_call(E_TYPE);
+        self.f.drop();
+        self.f.i32_const(0);
+        self.f.end();
+        self.leave();
+        self.temp_release(1);
+        Ok(())
+    }
+
     fn emit_saturated(
         &mut self,
         builtin: Builtin,
@@ -1213,6 +1390,11 @@ impl<'a> FC<'a> {
             self.f.end();
             self.temp_release(1);
             return Ok(());
+        }
+        if matches!(builtin, Builtin::AddInteger | Builtin::SubtractInteger | Builtin::MultiplyInteger
+            | Builtin::EqualsInteger | Builtin::LessThanInteger | Builtin::LessThanEqualsInteger)
+            && arg_exprs.len() == 2 {
+            return self.emit_integer_fast(builtin, arg_exprs, false);
         }
         // Simple binary helpers accept the operand stack directly.
         let op = match builtin {
@@ -1980,9 +2162,7 @@ impl<'a> FC<'a> {
                     if tail { self.f.return_(); }
                     return Ok(());
                 }
-                self.emit_expr(cond, false)?;
-                self.f.call(self.helpers.boolean);
-                self.f.i32_wrap_i64();
+                self.emit_condition(cond)?;
                 let bt = if tail { BlockType::Empty } else { BlockType::Result(ValType::I64) };
                 self.f.if_(bt);
                 self.enter();
@@ -10619,10 +10799,10 @@ fn emit_user_func(
     // indices. A fixed 384-slot pool bloated every engine stack frame,
     // even though most functions need fewer than twenty temporaries.
     let (_, needed) = emit_user_func_sized(
-        ir, plan, helpers, const_vals, canon_id, guest_mem, FC_TEMPS,
+        ir, plan, helpers, const_vals, canon_id, guest_mem, FC_TEMPS, true,
     )?;
     let (body, _) = emit_user_func_sized(
-        ir, plan, helpers, const_vals, canon_id, guest_mem, needed,
+        ir, plan, helpers, const_vals, canon_id, guest_mem, needed, false,
     )?;
     Ok(body)
 }
@@ -10635,6 +10815,7 @@ fn emit_user_func_sized(
     canon_id: u32,
     guest_mem: u64,
     temp_capacity: usize,
+    measure_temps: bool,
 ) -> EResult<(FB, usize)> {
     let func = &ir.functions[canon_id as usize];
     let (nparams, arity): (u32, usize) = match func.kind {
@@ -10717,6 +10898,7 @@ fn emit_user_func_sized(
         temps,
         temp_sp: 0,
         temp_max: 0,
+        measure_temps,
         open: 0,
         loop_open: None,
         loop_params,
@@ -11174,7 +11356,7 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
             f: FB::new(vec![(32, ValType::I64)]), ir, plan: &plan,
             alias: &plan.alias, helpers, const_vals: &const_vals,
             locals: (0..arity).collect(), env_ptr_local: 0,
-            temps: (arity..arity + 32).collect(), temp_sp: 0, temp_max: 0,
+            temps: (arity..arity + 32).collect(), temp_sp: 0, temp_max: 0, measure_temps: false,
             open: 0, loop_open: None, loop_params: vec![], cur_func: u32::MAX,
             guest_mem: GUEST_MEM_SIZE,
             outline_builtins: false,
