@@ -10930,6 +10930,28 @@ pub fn compile_program_to_wasm(p: &Program) -> Result<Vec<u8>, WasmBackendError>
     compile_ir_to_wasm(&ir)
 }
 
+/// Flat programs normally have no source names, and ordinary lowering omits
+/// readback ASTs. Keep the canonical IR id and actual parameter/arity metadata
+/// in that case; never manufacture a source binder for a synthesized function.
+fn user_function_name(f: &IrFunc) -> String {
+    let mut name = match f.kind {
+        FuncKind::Entry => format!("entry_{}", f.id),
+        FuncKind::Closure => format!("clo_{}_p{}", f.id, f.param.unwrap_or(0)),
+        FuncKind::Delay => format!("delay_{}", f.id),
+        FuncKind::CaseTarget(a) => format!("case_{}_a{a}", f.id),
+        FuncKind::Loop(a) => format!("loop_{}_a{a}", f.id),
+    };
+    if let Some(crate::ir::ReadbackInfo { ast_body: crate::ast::Term::Lam { param, .. }, .. }) = &f.readback {
+        // This is a binder inside the body, not the function's own parameter.
+        let hint: String = param.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
+        if !hint.is_empty() {
+            name.push_str("_body_");
+            name.push_str(&hint);
+        }
+    }
+    name
+}
+
 pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
     #[cfg(not(target_arch = "wasm32"))]
     let started = std::env::var_os("UPLCRANE_PROFILE").map(|_| std::time::Instant::now());
@@ -11407,6 +11429,24 @@ pub fn compile_ir_to_wasm(ir: &IrModule) -> Result<Vec<u8>, WasmBackendError> {
     module.section(&elem_sec2);
     module.section(&code_sec);
     module.section(&data_sec);
+    // Standard debug metadata only: no instructions, imports, or runtime work.
+    // Append in function-index order, including helpers and host entrypoints.
+    let mut function_names = wasm_encoder::NameMap::new();
+    for (index, &cid) in plan.func_of_wasm.iter().enumerate() {
+        function_names.append(index as u32, &user_function_name(&ir.functions[cid as usize]));
+    }
+    for (index, name) in hnames.iter().enumerate() {
+        function_names.append(n_user + index as u32, &format!("helper:{name}"));
+    }
+    for (index, builtin) in SHARED_BUILTINS.iter().enumerate() {
+        function_names.append(helpers.saturated_base + index as u32, &format!("builtin:{builtin:?}"));
+    }
+    for (index, name) in exp_names.iter().enumerate() {
+        function_names.append(export_base + index as u32, name);
+    }
+    let mut names = wasm_encoder::NameSection::new();
+    names.functions(&function_names);
+    module.section(&names);
     Ok(module.finish())
 }
 

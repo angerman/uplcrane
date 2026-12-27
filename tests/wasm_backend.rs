@@ -84,6 +84,58 @@ fn flat_roundtrip_compiles() {
     assert_eq!(&wasm[0..4], b"\0asm");
 }
 
+#[test]
+fn standard_function_names_decode_and_appear_in_v8_profiles() {
+    let wasm = uplcrane::compile_ir_to_wasm(&recursion_module(true)).unwrap();
+    let dir = std::path::Path::new("/tmp/wasm_unbox_bench");
+    std::fs::create_dir_all(dir).unwrap();
+    let profile = format!("name-test-{}.cpuprofile", std::process::id());
+    let script = r#"
+const fs = require('node:fs');
+const bytes = fs.readFileSync(0);
+if (!WebAssembly.validate(bytes)) throw Error('invalid module');
+const mod = new WebAssembly.Module(bytes);
+const sections = WebAssembly.Module.customSections(mod, 'name');
+if (sections.length !== 1) throw Error('expected one name section');
+const data = new Uint8Array(sections[0]);
+let p = 0;
+function leb() {
+  let n = 0, s = 0, b;
+  do { b = data[p++]; n += (b & 127) * 2**s; s += 7; } while (b & 128);
+  return n;
+}
+if (data[p++] !== 1) throw Error('expected function names');
+const size = leb(), end = p + size, count = leb(), names = new Map();
+let previous = -1;
+for (let i = 0; i < count; i++) {
+  const index = leb(), length = leb();
+  if (index <= previous) throw Error('name indices not increasing');
+  previous = index;
+  names.set(index, new TextDecoder('utf-8', {fatal:true}).decode(data.slice(p, p + length)));
+  p += length;
+}
+if (p !== end || p !== data.length) throw Error('name subsection length');
+for (const name of ['entry_0', 'loop_1_a1', 'helper:add_int', 'builtin:MemLoadU32', 'run_entry']) {
+  if (![...names.values()].includes(name)) throw Error(`missing ${name}`);
+}
+const ex = new WebAssembly.Instance(mod, {}).exports;
+const until = performance.now() + 150;
+do { if (ex.run_entry() !== 84n) throw Error('wrong loop result'); } while (performance.now() < until);
+"#;
+    let mut child = Command::new("timeout")
+        .args(["30", "node", "--cpu-prof", "--cpu-prof-interval=100",
+            "--cpu-prof-dir=/tmp/wasm_unbox_bench", &format!("--cpu-prof-name={profile}"), "-e", script])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("Node profiler");
+    child.stdin.take().unwrap().write_all(&wasm).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let path = dir.join(profile);
+    let profile = std::fs::read_to_string(&path).unwrap();
+    assert!(profile.contains("loop_1_a1"), "V8 profile omitted loop function name");
+    std::fs::remove_file(path).unwrap();
+}
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
