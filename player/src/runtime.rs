@@ -311,13 +311,115 @@ impl Default for TelemetrySnapshot {
 
 /// Latest guest framebuffer copy. `generation` increments
 /// every tic that produced a new pixel frame, so the GPU only
-/// re-uploads when something actually changed.
-#[derive(Debug, Clone, Default)]
+/// re-uploads when something actually changed. `rgba` is
+/// shared zero-copy: cloning a snapshot bumps an `Arc`
+/// refcount instead of copying the frame bytes.
+#[derive(Debug, Clone)]
 pub struct FrameBufferSnapshot {
     pub generation: u64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
+}
+
+impl Default for FrameBufferSnapshot {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            width: 0,
+            height: 0,
+            rgba: Arc::from([]),
+        }
+    }
+}
+
+/// When the software frame SHA-256 is (re)computed for a
+/// captured frame. Interactive playback skips the 229–256 KB
+/// hash on most tics; recording, pause/step, and the final
+/// tic of a replay or headless run always refresh it, so the
+/// published hash stays bit-exact where it is consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HashPolicy {
+    /// Hash whenever the frame bytes changed since the last
+    /// computed hash (no-op when unchanged).
+    Always,
+    /// Never hash on this capture; any previous hash is left
+    /// untouched (and stale) until a later refresh.
+    Never,
+    /// Hash at most once per [`HASH_REFRESH_INTERVAL`] of
+    /// wall-clock time, and only when the bytes changed.
+    #[default]
+    Lazy,
+}
+
+/// Live-telemetry hash cadence for interactive playback.
+pub const HASH_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Whether `policy` should recompute the frame hash now:
+/// only when the frame changed since `hashed_generation`
+/// and the policy (plus, for `Lazy`, the 500 ms cadence)
+/// allows it.
+fn hash_should_compute(
+    policy: HashPolicy,
+    hashed_generation: u64,
+    fb_generation: u64,
+    last_hash_instant: Instant,
+) -> bool {
+    if hashed_generation == fb_generation {
+        return false;
+    }
+    match policy {
+        HashPolicy::Always => true,
+        HashPolicy::Never => false,
+        HashPolicy::Lazy => last_hash_instant.elapsed() >= HASH_REFRESH_INTERVAL,
+    }
+}
+
+/// The bytes a frame hash covers: raw pixel RGBA for pixel
+/// guests, the raw guest state record (never the diagnostic
+/// RGBA) for state-snapshot guests.
+fn compute_frame_sha256(is_state_snapshot: bool, pixel: &[u8], snapshot: &[u8]) -> String {
+    if is_state_snapshot {
+        sha256_hex(snapshot)
+    } else {
+        sha256_hex(pixel)
+    }
+}
+
+/// Store a pixel frame zero-copy when it changed: identical
+/// dimensions and bytes reuse the existing `Arc` allocation
+/// and leave `generation` untouched (zero allocation);
+/// otherwise a single new `Arc<[u8]>` is allocated and
+/// `generation` increments. Returns whether the frame changed.
+fn update_pixel_frame(
+    last: &mut Arc<[u8]>,
+    last_width: &mut u32,
+    last_height: &mut u32,
+    generation: &mut u64,
+    width: u32,
+    height: u32,
+    mem: &[u8],
+) -> bool {
+    if *last_width == width && *last_height == height && &**last == mem {
+        return false;
+    }
+    *last = Arc::<[u8]>::from(mem);
+    *last_width = width;
+    *last_height = height;
+    *generation += 1;
+    true
+}
+
+/// Store raw state-snapshot record bytes zero-copy when they
+/// changed (see [`update_pixel_frame`]). Returns whether the
+/// record changed.
+fn update_snapshot_frame(last: &mut Arc<[u8]>, generation: &mut u64, raw: &[u8]) -> bool {
+    if &**last == raw {
+        return false;
+    }
+    *last = Arc::<[u8]>::from(raw);
+    *generation += 1;
+    true
 }
 
 /// Everything the UI thread reads from the worker.
@@ -376,11 +478,23 @@ pub struct Runner {
     pub tic_count: u64,
     pub gametic: i64,
     pub frame_sha256: String,
+    /// `fb_generation` value the current `frame_sha256` was
+    /// computed for; `u64::MAX` means never hashed (dirty).
+    pub hashed_generation: u64,
+    /// Bumps only when the captured bytes (or the pixel
+    /// dimensions, or the pixel/snapshot kind) actually change.
+    pub fb_generation: u64,
+    /// When `frame_sha256` was last computed (hash cadence).
+    pub last_hash_instant: Instant,
     pub snapshot: Option<SnapshotProbe>,
     /// Last pixel frame (empty for state-snapshot guests).
-    pub last_rgba: Vec<u8>,
+    /// Shared zero-copy with published snapshots.
+    pub last_rgba: Arc<[u8]>,
     /// Last snapshot record bytes (empty for pixel guests).
-    pub last_snapshot_bytes: Vec<u8>,
+    pub last_snapshot_bytes: Arc<[u8]>,
+    /// Dimensions of `last_rgba` (0x0 before the first frame).
+    last_fb_width: u32,
+    last_fb_height: u32,
     pad: (u16, u16),
     descent: DescentArenaInput,
     pending_mouse_dx: i32,
@@ -516,9 +630,14 @@ impl Runner {
             tic_count: 0,
             gametic: 0,
             frame_sha256: String::new(),
+            hashed_generation: u64::MAX,
+            fb_generation: 0,
+            last_hash_instant: Instant::now(),
             snapshot: None,
-            last_rgba: Vec::new(),
-            last_snapshot_bytes: Vec::new(),
+            last_rgba: Arc::from([]),
+            last_snapshot_bytes: Arc::from([]),
+            last_fb_width: 0,
+            last_fb_height: 0,
             pad: (0, 0),
             descent: DescentArenaInput::default(),
             pending_mouse_dx: 0,
@@ -650,8 +769,8 @@ impl Runner {
 
     /// Execute exactly one guest tic (absolute tic number
     /// `tic_count + 1`), draining audio and capturing the
-    /// resulting frame hash afterwards.
-    pub fn tick_once(&mut self) -> Result<(), String> {
+    /// resulting frame afterwards, hashing under `policy`.
+    pub fn tick_once_with_policy(&mut self, policy: HashPolicy) -> Result<(), String> {
         let tic = (self.tic_count + 1) as i64;
         if self.kind == CartridgeKind::Descent {
             let merged = consume_pending_mouse(
@@ -685,7 +804,13 @@ impl Runner {
         }
         self.tic_count += 1;
         self.drain_audio()?;
-        self.capture_frame()
+        self.capture_frame_with_policy(policy)
+    }
+
+    /// Execute exactly one guest tic and capture its frame,
+    /// always refreshing the frame hash when the bytes changed.
+    pub fn tick_once(&mut self) -> Result<(), String> {
+        self.tick_once_with_policy(HashPolicy::Always)
     }
 
     fn drain_audio(&mut self) -> Result<(), String> {
@@ -723,10 +848,46 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether the current frame bytes differ from the ones
+    /// `frame_sha256` was computed over.
+    pub fn hash_dirty(&self) -> bool {
+        self.hashed_generation != self.fb_generation
+    }
+
+    /// Recompute `frame_sha256` from the currently stored
+    /// bytes iff they changed since the last computation.
+    /// For state-snapshot guests this hashes the raw record
+    /// bytes, never the diagnostic RGBA. Bit-exact with
+    /// hashing on every tic.
+    pub fn ensure_frame_sha256(&mut self) {
+        if self.hashed_generation == self.fb_generation {
+            return;
+        }
+        self.frame_sha256 = compute_frame_sha256(
+            self.kind == CartridgeKind::StateSnapshot,
+            &self.last_rgba,
+            &self.last_snapshot_bytes,
+        );
+        self.hashed_generation = self.fb_generation;
+        self.last_hash_instant = Instant::now();
+    }
+
+    fn apply_hash_policy(&mut self, policy: HashPolicy) {
+        if hash_should_compute(
+            policy,
+            self.hashed_generation,
+            self.fb_generation,
+            self.last_hash_instant,
+        ) {
+            self.ensure_frame_sha256();
+        }
+    }
+
     /// Probe `fb_info`, refine the kind from guest memory, and
-    /// capture the frame (RGBA copy + SHA-256 for pixel kinds,
-    /// snapshot record + SHA-256 for state snapshots).
-    pub fn capture_frame(&mut self) -> Result<(), String> {
+    /// capture the frame. Unchanged bytes reuse the stored
+    /// `Arc<[u8]>` allocation (zero allocation, no generation
+    /// bump); the SHA-256 refresh follows `policy`.
+    pub fn capture_frame_with_policy(&mut self, policy: HashPolicy) -> Result<(), String> {
         let (fb_ptr, gametic) = self.fb_info()?;
         self.gametic = gametic;
         let mem_len = self.ctx.linear_mem().len();
@@ -735,13 +896,26 @@ impl Runner {
                 "fb_info pointer {fb_ptr} outside linear memory ({mem_len} bytes)"
             ));
         }
+        let was_snapshot = self.kind == CartridgeKind::StateSnapshot;
         if let Some(probe) = probe_snapshot(self.ctx.linear_mem(), fb_ptr) {
             self.kind = CartridgeKind::StateSnapshot;
-            let bytes = snapshot_bytes(self.ctx.linear_mem(), fb_ptr, &probe).to_vec();
-            self.frame_sha256 = sha256_hex(&bytes);
-            self.last_snapshot_bytes = bytes;
-            self.last_rgba = Vec::new();
+            let raw = snapshot_bytes(self.ctx.linear_mem(), fb_ptr, &probe);
+            let stored = update_snapshot_frame(
+                &mut self.last_snapshot_bytes,
+                &mut self.fb_generation,
+                raw,
+            );
+            if !was_snapshot && !stored {
+                // Kind switched to snapshot with record bytes
+                // coincidentally equal to the previous record:
+                // still a new frame kind, so it must publish.
+                self.fb_generation += 1;
+            }
+            self.last_rgba = Arc::from([]);
+            self.last_fb_width = 0;
+            self.last_fb_height = 0;
             self.snapshot = Some(probe);
+            self.apply_hash_policy(policy);
             return Ok(());
         }
         if matches!(self.kind, CartridgeKind::GenericPixel { .. })
@@ -753,26 +927,53 @@ impl Runner {
             // Hinted snapshot guest whose record probe missed:
             // hash a bounded record instead of drawing garbage.
             let end = (fb_ptr + 1616).min(mem_len);
-            let bytes = self.ctx.linear_mem()[fb_ptr..end].to_vec();
-            self.frame_sha256 = sha256_hex(&bytes);
-            self.last_snapshot_bytes = bytes;
-            self.last_rgba = Vec::new();
+            let raw = &self.ctx.linear_mem()[fb_ptr..end];
+            let changed = update_snapshot_frame(
+                &mut self.last_snapshot_bytes,
+                &mut self.fb_generation,
+                raw,
+            );
+            if !changed && !was_snapshot {
+                self.fb_generation += 1;
+            }
+            self.last_rgba = Arc::from([]);
+            self.last_fb_width = 0;
+            self.last_fb_height = 0;
+            self.apply_hash_policy(policy);
             return Ok(());
         }
         let len = self.resolved.frame_bytes();
-        let fb = self
-            .ctx
-            .linear_mem()
-            .get(fb_ptr..fb_ptr + len)
-            .ok_or_else(|| {
-                format!("framebuffer [{fb_ptr}..{}] outside linear memory", fb_ptr + len)
-            })?
-            .to_vec();
-        self.frame_sha256 = sha256_hex(&fb);
-        self.last_rgba = fb;
-        self.last_snapshot_bytes = Vec::new();
+        let (width, height) = (self.resolved.width, self.resolved.height);
+        let mem = self.ctx.linear_mem();
+        let fb = mem.get(fb_ptr..fb_ptr + len).ok_or_else(|| {
+            format!("framebuffer [{fb_ptr}..{}] outside linear memory", fb_ptr + len)
+        })?;
+        // Compare-then-allocate: identical dimensions and
+        // bytes keep the existing Arc (0 bytes allocated);
+        // a kind switch away from snapshot always counts as
+        // changed even if the byte slices coincide.
+        let stored = update_pixel_frame(
+            &mut self.last_rgba,
+            &mut self.last_fb_width,
+            &mut self.last_fb_height,
+            &mut self.fb_generation,
+            width,
+            height,
+            fb,
+        );
+        if was_snapshot && !stored {
+            self.fb_generation += 1;
+        }
+        self.last_snapshot_bytes = Arc::from([]);
         self.snapshot = None;
+        self.apply_hash_policy(policy);
         Ok(())
+    }
+
+    /// Capture the current frame, always refreshing the
+    /// frame hash when the bytes changed.
+    pub fn capture_frame(&mut self) -> Result<(), String> {
+        self.capture_frame_with_policy(HashPolicy::Always)
     }
 
     pub fn stats(&self) -> uplcrane::LazyStats {
@@ -816,6 +1017,25 @@ impl RuntimeHandle {
     }
 }
 
+/// Elevate the calling (JIT worker) thread to interactive
+/// QoS on macOS so live gameplay is scheduled ahead of
+/// background batch jobs. No-op elsewhere; a nonzero status
+/// is not fatal.
+#[cfg(target_os = "macos")]
+fn elevate_jit_thread_qos() {
+    // QOS_CLASS_USER_INTERACTIVE = 0x21 (sys/qos.h on Darwin).
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: pthread_set_qos_class_self_np operates solely on the calling
+    // thread's scheduling QoS class and returns an errno-style status code.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn elevate_jit_thread_qos() {}
+
 /// Spawn the JIT worker thread and the audio sink.
 pub fn spawn_runtime() -> RuntimeHandle {
     let audio = crate::audio::AudioSink::new();
@@ -825,7 +1045,10 @@ pub fn spawn_runtime() -> RuntimeHandle {
     let thread_shared = shared.clone();
     std::thread::Builder::new()
         .name("uplcrane-player-jit".to_string())
-        .spawn(move || worker_loop(rx, thread_shared, Some(audio_shared)))
+        .spawn(move || {
+            elevate_jit_thread_qos();
+            worker_loop(rx, thread_shared, Some(audio_shared))
+        })
         .expect("failed to spawn JIT worker thread");
     RuntimeHandle {
         tx,
@@ -914,7 +1137,9 @@ struct WorkerState {
     replay_result: Option<ReplayVerification>,
     waiting_path: Option<PathBuf>,
     generation: u64,
-    last_published_sha: String,
+    /// Runner `fb_generation` most recently published to the
+    /// shared framebuffer (`u64::MAX` forces a republish).
+    last_published_fb_generation: u64,
     fps: f64,
     tick_ms: f64,
     window_start: Instant,
@@ -936,7 +1161,7 @@ impl Default for WorkerState {
             replay_result: None,
             waiting_path: None,
             generation: 0,
-            last_published_sha: String::new(),
+            last_published_fb_generation: u64::MAX,
             fps: 0.0,
             tick_ms: 0.0,
             window_start: Instant::now(),
@@ -1020,24 +1245,26 @@ impl WorkerState {
                 replay_result: self.replay_result.clone(),
             };
             if runner.kind != CartridgeKind::StateSnapshot && !runner.last_rgba.is_empty() {
-                if runner.frame_sha256 != self.last_published_sha {
-                    self.last_published_sha = runner.frame_sha256.clone();
+                if runner.fb_generation != self.last_published_fb_generation {
+                    self.last_published_fb_generation = runner.fb_generation;
                     self.generation += 1;
                     state.framebuffer = FrameBufferSnapshot {
                         generation: self.generation,
                         width: runner.resolved.width,
                         height: runner.resolved.height,
-                        rgba: runner.last_rgba.clone(),
+                        // O(1) Arc refcount bump, no frame copy.
+                        rgba: Arc::clone(&runner.last_rgba),
                     };
                 }
                 // Unchanged frame: keep the published snapshot
                 // (and its generation) as-is.
             } else {
+                self.last_published_fb_generation = runner.fb_generation;
                 state.framebuffer = FrameBufferSnapshot {
                     generation: self.generation,
                     width: runner.resolved.width,
                     height: runner.resolved.height,
-                    rgba: Vec::new(),
+                    rgba: Arc::from([]),
                 };
             }
         }
@@ -1106,6 +1333,8 @@ impl WorkerState {
                     return;
                 }
                 self.generation += 1;
+                // Fresh runner: force its first frame to publish.
+                self.last_published_fb_generation = u64::MAX;
                 self.runner = Some(runner);
                 self.recording = false;
                 self.replay_log.clear();
@@ -1146,12 +1375,12 @@ impl WorkerState {
         self.runner.is_some()
     }
 
-    fn do_tic(&mut self, shared: &Arc<Mutex<SharedState>>) {
+    fn do_tic(&mut self, shared: &Arc<Mutex<SharedState>>, policy: HashPolicy) {
         let Some(runner) = self.runner.as_mut() else {
             return;
         };
         let t0 = Instant::now();
-        match runner.tick_once() {
+        match runner.tick_once_with_policy(policy) {
             Ok(()) => {
                 self.tick_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.window_tics += 1;
@@ -1171,6 +1400,11 @@ impl WorkerState {
     }
 
     fn verify_replay(&mut self, shared: &Arc<Mutex<SharedState>>) {
+        // The expected hash must be exact for the live state,
+        // even if interactive tics skipped hashing.
+        if let Some(runner) = self.runner.as_mut() {
+            runner.ensure_frame_sha256();
+        }
         let Some(runner) = self.runner.as_ref() else {
             return;
         };
@@ -1204,7 +1438,14 @@ impl WorkerState {
                 for ev in log.events_at(tic - 1) {
                     fresh.apply_input(ev)?;
                 }
-                fresh.tick_once()?;
+                // Only the final tic needs its hash; hashing
+                // just there is bit-identical to every tic.
+                let policy = if tic == total {
+                    HashPolicy::Always
+                } else {
+                    HashPolicy::Never
+                };
+                fresh.tick_once_with_policy(policy)?;
                 if tic % 256 == 0 {
                     self.set_phase(
                         shared,
@@ -1283,6 +1524,12 @@ fn worker_loop(
             Some(RuntimeCommand::SetPaused(paused)) => {
                 st.paused = paused;
                 st.next_due = None;
+                if paused {
+                    // Entering Paused publishes an exact hash.
+                    if let Some(runner) = st.runner.as_mut() {
+                        runner.ensure_frame_sha256();
+                    }
+                }
                 if st.runner.is_some() {
                     st.set_phase(
                         &shared,
@@ -1297,7 +1544,7 @@ fn worker_loop(
             }
             Some(RuntimeCommand::StepOneTic) => {
                 if st.runner.is_some() {
-                    st.do_tic(&shared);
+                    st.do_tic(&shared, HashPolicy::Always);
                 }
             }
             Some(RuntimeCommand::Reset) => {
@@ -1346,7 +1593,10 @@ fn worker_loop(
             }
             Some(RuntimeCommand::StopRecording) => {
                 st.recording = false;
-                if let Some(runner) = st.runner.as_ref() {
+                if let Some(runner) = st.runner.as_mut() {
+                    // Exact even when 0 tics elapsed since
+                    // StartRecording or hashing was skipped.
+                    runner.ensure_frame_sha256();
                     st.recorded_tics = runner.tic_count;
                     st.recorded_sha = runner.frame_sha256.clone();
                 }
@@ -1358,7 +1608,8 @@ fn worker_loop(
                 } else {
                     // Verify the recording so far without
                     // stopping it: snapshot counters first.
-                    if let Some(runner) = st.runner.as_ref() {
+                    if let Some(runner) = st.runner.as_mut() {
+                        runner.ensure_frame_sha256();
                         st.recorded_tics = runner.tic_count;
                         st.recorded_sha = runner.frame_sha256.clone();
                     }
@@ -1379,16 +1630,23 @@ fn worker_loop(
                 .as_ref()
                 .map(|r| r.resolved.clock_hz)
                 .unwrap_or(35);
+            // Recording hashes every tic; interactive play
+            // hashes lazily (500 ms cadence, changed frames only).
+            let tic_policy = if st.recording {
+                HashPolicy::Always
+            } else {
+                HashPolicy::Lazy
+            };
             match st.clock_mode.target_hz(native_hz) {
                 None => {
-                    st.do_tic(&shared);
+                    st.do_tic(&shared, tic_policy);
                 }
                 Some(hz) => {
                     let period = Duration::from_secs_f64(1.0 / hz);
                     let now = Instant::now();
                     let due = *st.next_due.get_or_insert(now + period);
                     if now >= due {
-                        st.do_tic(&shared);
+                        st.do_tic(&shared, tic_policy);
                         let mut next = due + period;
                         if next <= now {
                             next = now + period;
@@ -1518,27 +1776,36 @@ pub fn run_headless(
     }
     let kind = runner.kind;
     let is_snapshot = kind == CartridgeKind::StateSnapshot;
+    runner.ensure_frame_sha256();
     let frame_sha256 = runner.frame_sha256.clone();
     let gametic = runner.gametic;
 
     let (png_path, png_bytes, colors) = if let Some(out) = png_out {
-        let rgba = if is_snapshot {
-            diagnostic_rgba(&runner.last_snapshot_bytes, width, height)
+        if is_snapshot {
+            let rgba = diagnostic_rgba(&runner.last_snapshot_bytes[..], width, height);
+            let bytes = write_png(&rgba, width, height, out)?;
+            (Some(out.to_path_buf()), bytes, distinct_colors(&rgba))
         } else {
-            runner.last_rgba.clone()
-        };
-        let bytes = write_png(&rgba, width, height, out)?;
-        (Some(out.to_path_buf()), bytes, distinct_colors(&rgba))
+            let bytes = write_png(&runner.last_rgba[..], width, height, out)?;
+            (Some(out.to_path_buf()), bytes, distinct_colors(&runner.last_rgba[..]))
+        }
     } else {
-        (None, 0, distinct_colors(&runner.last_rgba))
+        (None, 0, distinct_colors(&runner.last_rgba[..]))
     };
 
     let verify = if verify_replay {
         let t0 = Instant::now();
         let mut fresh = Runner::build(resolved, None, |_| {})?;
-        for _ in 0..tics {
-            fresh.tick_once()?;
+        for tic in 0..tics {
+            // Final tic only: bit-identical hash, less hashing.
+            let policy = if tic + 1 == tics {
+                HashPolicy::Always
+            } else {
+                HashPolicy::Never
+            };
+            fresh.tick_once_with_policy(policy)?;
         }
+        fresh.ensure_frame_sha256();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let actual = fresh.frame_sha256.clone();
         Some(if actual == frame_sha256 {
@@ -1717,5 +1984,172 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update([1u8, 2, 3]);
         assert_eq!(sha256_hex(&[1, 2, 3]).len(), 64);
+    }
+
+    #[test]
+    fn arc_framebuffer_sharing_is_zero_copy_when_unchanged() {
+        let mut last: Arc<[u8]> = Arc::from([]);
+        let (mut w, mut h, mut generation) = (0u32, 0u32, 0u64);
+        let frame_a = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert!(update_pixel_frame(
+            &mut last, &mut w, &mut h, &mut generation, 2, 1, &frame_a
+        ));
+        assert_eq!(generation, 1);
+        let first = Arc::clone(&last);
+
+        // Identical dimensions and bytes: same allocation, no bump.
+        assert!(!update_pixel_frame(
+            &mut last, &mut w, &mut h, &mut generation, 2, 1, &frame_a
+        ));
+        assert!(Arc::ptr_eq(&first, &last));
+        assert_eq!(generation, 1);
+
+        // Cloning a published snapshot shares the allocation.
+        let snap = FrameBufferSnapshot {
+            generation,
+            width: w,
+            height: h,
+            rgba: Arc::clone(&last),
+        };
+        let snap_clone = snap.clone();
+        assert!(Arc::ptr_eq(&snap.rgba, &snap_clone.rgba));
+
+        // Changed bytes: new allocation, generation increments.
+        let frame_b = [9u8, 2, 3, 4, 5, 6, 7, 8];
+        assert!(update_pixel_frame(
+            &mut last, &mut w, &mut h, &mut generation, 2, 1, &frame_b
+        ));
+        assert!(!Arc::ptr_eq(&first, &last));
+        assert_eq!(generation, 2);
+        assert_eq!(&*last, &frame_b[..]);
+
+        // Same bytes under new dimensions also counts as changed.
+        assert!(update_pixel_frame(
+            &mut last, &mut w, &mut h, &mut generation, 1, 2, &frame_b
+        ));
+        assert_eq!(generation, 3);
+        assert_eq!((w, h), (1, 2));
+
+        // Snapshot records follow the same rule.
+        let mut snap_bytes: Arc<[u8]> = Arc::from([]);
+        let mut snap_generation = 0u64;
+        assert!(update_snapshot_frame(
+            &mut snap_bytes,
+            &mut snap_generation,
+            b"CFSN-record-v1"
+        ));
+        let snap_first = Arc::clone(&snap_bytes);
+        assert!(!update_snapshot_frame(
+            &mut snap_bytes,
+            &mut snap_generation,
+            b"CFSN-record-v1"
+        ));
+        assert!(Arc::ptr_eq(&snap_first, &snap_bytes));
+        assert_eq!(snap_generation, 1);
+        assert!(update_snapshot_frame(
+            &mut snap_bytes,
+            &mut snap_generation,
+            b"CFSN-record-v2"
+        ));
+        assert!(!Arc::ptr_eq(&snap_first, &snap_bytes));
+        assert_eq!(snap_generation, 2);
+
+        // Empty default snapshot: no bytes, generation zero.
+        let empty = FrameBufferSnapshot::default();
+        assert!(empty.rgba.is_empty());
+        assert_eq!(empty.generation, 0);
+    }
+
+    #[test]
+    fn lazy_sha256_skipping_is_bit_exact() {
+        use sha2::{Digest, Sha256};
+        // Independent oracle: digest straight from sha2.
+        let independent = |bytes: &[u8]| -> String {
+            let digest = Sha256::digest(bytes);
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(HASH_REFRESH_INTERVAL, Duration::from_millis(500));
+
+        let mut last: Arc<[u8]> = Arc::from([]);
+        let (mut w, mut h, mut generation) = (0u32, 0u32, 0u64);
+        let mut hashed_generation = u64::MAX;
+        let mut last_hash_instant = Instant::now();
+
+        // First frame hashed (initial load).
+        let frame1 = [1u8, 2, 3, 4];
+        assert!(update_pixel_frame(
+            &mut last, &mut w, &mut h, &mut generation, 1, 1, &frame1
+        ));
+        assert!(hash_should_compute(
+            HashPolicy::Always,
+            hashed_generation,
+            generation,
+            last_hash_instant
+        ));
+        let mut frame_sha256 = compute_frame_sha256(false, &last, &[]);
+        hashed_generation = generation;
+        last_hash_instant = Instant::now();
+        assert_eq!(frame_sha256, independent(&frame1));
+        // Clean: Always does not recompute.
+        assert!(!hash_should_compute(
+            HashPolicy::Always,
+            hashed_generation,
+            generation,
+            last_hash_instant
+        ));
+
+        // Changed frame under Never: hash stays stale, not wrong.
+        let frame2 = [5u8, 6, 7, 8];
+        assert!(update_pixel_frame(
+            &mut last, &mut w, &mut h, &mut generation, 1, 1, &frame2
+        ));
+        assert!(!hash_should_compute(
+            HashPolicy::Never,
+            hashed_generation,
+            generation,
+            last_hash_instant
+        ));
+        // Lazy inside the 500 ms cadence also skips.
+        assert!(!hash_should_compute(
+            HashPolicy::Lazy,
+            hashed_generation,
+            generation,
+            last_hash_instant
+        ));
+        assert_eq!(frame_sha256, independent(&frame1));
+        assert_ne!(frame_sha256, independent(&frame2));
+        // Lazy once the cadence has elapsed computes.
+        let long_ago = Instant::now() - Duration::from_millis(600);
+        assert!(hash_should_compute(
+            HashPolicy::Lazy,
+            hashed_generation,
+            generation,
+            long_ago
+        ));
+        // On-demand refresh (pause / stop-recording / final tic)
+        // lands bit-exact on the current bytes.
+        frame_sha256 = compute_frame_sha256(false, &last, &[]);
+        hashed_generation = generation;
+        assert_eq!(frame_sha256, independent(&frame2));
+        assert_eq!(frame_sha256, sha256_hex(&frame2));
+
+        // Unchanged frame: no generation bump, hash already exact.
+        assert!(!update_pixel_frame(
+            &mut last, &mut w, &mut h, &mut generation, 1, 1, &frame2
+        ));
+        assert_eq!(hashed_generation, generation);
+        assert_eq!(frame_sha256, independent(&frame2));
+
+        // Snapshot guests hash the raw record, never RGBA bytes.
+        let record = b"CFSN-state-record-bytes";
+        let pixel = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        assert_eq!(
+            compute_frame_sha256(true, &pixel, record),
+            independent(record)
+        );
+        assert_ne!(
+            compute_frame_sha256(true, &pixel, record),
+            independent(&pixel)
+        );
     }
 }
