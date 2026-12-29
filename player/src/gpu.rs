@@ -1,5 +1,5 @@
 //! `wgpu` (Metal on macOS) presentation: the guest
-//! framebuffer blit with Pixel/CRT shader modes, plus the
+//! framebuffer blit with Pixel/Scanlines/CRT shader modes, plus the
 //! `egui-wgpu` overlay pass in the same command encoder.
 
 use std::sync::Arc;
@@ -14,6 +14,10 @@ pub enum ShaderMode {
     /// Crisp nearest-neighbor scaling, zero blur.
     #[default]
     Pixel,
+    /// Flat nearest-neighbor image with source-row scanlines:
+    /// no curvature, grille, or vignette; brightness-matched
+    /// to Pixel.
+    Scanlines,
     /// Gentle curvature, source-row scanlines, aperture
     /// grille, vignette; brightness-matched to Pixel.
     Crt,
@@ -24,7 +28,8 @@ impl ShaderMode {
     pub fn uniform_value(&self) -> u32 {
         match self {
             ShaderMode::Pixel => 0,
-            ShaderMode::Crt => 1,
+            ShaderMode::Scanlines => 1,
+            ShaderMode::Crt => 2,
         }
     }
 }
@@ -544,6 +549,24 @@ mod tests {
             Some([0, 10, 80, 30])
         );
         assert_eq!(scissor_rect([90.0, 0.0, 10.0, 10.0], (80, 40)), None);
+    }
+
+    #[test]
+    fn shader_modes_match_wgsl_and_validate() {
+        // `shader.wgsl` branches on 0 = Pixel, 1 = Scanlines,
+        // 2 = CRT.
+        assert_eq!(ShaderMode::Pixel.uniform_value(), 0);
+        assert_eq!(ShaderMode::Scanlines.uniform_value(), 1);
+        assert_eq!(ShaderMode::Crt.uniform_value(), 2);
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(include_str!("shader.wgsl"))
+            .unwrap_or_else(|e| panic!("shader.wgsl: {e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("shader.wgsl: {e:?}"));
     }
 
     #[test]

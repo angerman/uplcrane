@@ -9,17 +9,35 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::cartridge::is_asset_path;
 use crate::gpu::{GpuState, Presentation, ShaderMode, fit_rect};
-use crate::theme::{VIEWPORT_INSET_PT, apply_theme};
+use crate::theme::{INSPECTOR_W, VIEWPORT_INSET_PT, apply_theme};
 use crate::input::{GamepadPoller, InputEvent, LiveInput};
 use crate::runtime::{ClockMode, RuntimeCommand, RuntimeHandle, RuntimePhase, spawn_runtime};
 use crate::ui::{
     DropKind, UiAction, UiState, classify_drop, draw_ui,
 };
+
+/// Initial window: a calm 4:3 game-first canvas with the
+/// inspector closed.
+const DEFAULT_WINDOW: (f64, f64) = (960.0, 720.0);
+/// Smallest window that still fits the full toolbar.
+const MIN_WINDOW: (f64, f64) = (840.0, 560.0);
+
+/// Whether a key press toggles the inspector: Cmd+I (Ctrl+I off
+/// macOS) always, and a bare I only while no guest is loaded
+/// (neither running nor paused), because I is a game key (DOOM `i`,
+/// SNES X) and paused guests accept input for stepping/resuming.
+fn is_inspector_shortcut(code: KeyCode, mods: ModifiersState, guest_loaded: bool) -> bool {
+    if code != KeyCode::KeyI {
+        return false;
+    }
+    let primary = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
+    mods == primary || (mods.is_empty() && !guest_loaded)
+}
 
 /// User event for the winit event loop. On macOS, Finder
 /// "Open With" / double-click / Dock drops arrive as
@@ -72,6 +90,9 @@ pub fn run_gui(
         viewport_rect: egui::Rect::ZERO,
         last_mouse_pos: None,
         frame_count: 0,
+        modifiers: ModifiersState::empty(),
+        inspector_key_down: false,
+        grown_for_inspector: false,
     };
     event_loop
         .run_app(&mut app)
@@ -93,6 +114,13 @@ struct App {
     viewport_rect: egui::Rect,
     last_mouse_pos: Option<(f64, f64)>,
     frame_count: u64,
+    modifiers: ModifiersState,
+    /// The I press that toggled the inspector; its repeats and
+    /// release are swallowed too so the guest never sees them.
+    inspector_key_down: bool,
+    /// The window was widened by `INSPECTOR_W` when the
+    /// inspector opened; closing it gives that width back.
+    grown_for_inspector: bool,
 }
 
 impl App {
@@ -171,10 +199,39 @@ impl App {
         }
     }
 
+    /// Show or hide the inspector. Opening it widens a windowed
+    /// (not maximized, not fullscreen) window by the panel width
+    /// when the screen has room, so the game area keeps its
+    /// size; closing it returns exactly that width.
+    fn toggle_inspector(&mut self) {
+        let open = !self.ui_state.show_inspector;
+        self.ui_state.show_inspector = open;
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        let delta = INSPECTOR_W as f64;
+        if open {
+            let free = window.is_maximized() || window.fullscreen().is_some();
+            let screen_w = window
+                .current_monitor()
+                .map(|m| m.size().to_logical::<f64>(m.scale_factor()).width)
+                .unwrap_or(0.0);
+            if !free && size.width + delta <= screen_w {
+                let _ = window.request_inner_size(LogicalSize::new(size.width + delta, size.height));
+                self.grown_for_inspector = true;
+            }
+        } else if std::mem::take(&mut self.grown_for_inspector) {
+            let width = (size.width - delta).max(MIN_WINDOW.0);
+            let _ = window.request_inner_size(LogicalSize::new(width, size.height));
+        }
+    }
+
     fn handle_action(&mut self, action: UiAction) {
         match action {
             UiAction::OpenCartridge => self.open_cartridge_dialog(),
             UiAction::OpenAsset => self.open_asset_dialog(),
+            UiAction::ToggleInspector => self.toggle_inspector(),
             UiAction::TogglePause => {
                 let paused = matches!(self.runtime.snapshot().phase, RuntimePhase::Paused);
                 self.runtime.send(RuntimeCommand::SetPaused(!paused));
@@ -218,8 +275,8 @@ impl ApplicationHandler<AppEvent> for App {
         }
         let attrs = WindowAttributes::default()
             .with_title("UPLCrane Player")
-            .with_inner_size(LogicalSize::new(1280.0f64, 800.0f64))
-            .with_min_inner_size(LogicalSize::new(1080.0f64, 640.0f64))
+            .with_inner_size(LogicalSize::new(DEFAULT_WINDOW.0, DEFAULT_WINDOW.1))
+            .with_min_inner_size(LogicalSize::new(MIN_WINDOW.0, MIN_WINDOW.1))
             .with_theme(Some(winit::window::Theme::Dark));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -302,6 +359,9 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::HoveredFileCancelled => {
                 self.ui_state.drag_paths.clear();
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::Focused(false) => {
                 // Focus loss: release every held key so none
                 // sticks in the guest, forget mouse-cursor
@@ -309,6 +369,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // huge delta), and drop any cursor grab.
                 let events = self.live.release_all_keys();
                 self.forward(events);
+                self.inspector_key_down = false;
                 self.last_mouse_pos = None;
                 let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
                 let _ = window.set_cursor_visible(true);
@@ -329,6 +390,24 @@ impl ApplicationHandler<AppEvent> for App {
                 if code == KeyCode::Escape && key_state == ElementState::Pressed {
                     // Esc stays a guest key; it never closes
                     // the window.
+                }
+                if code == KeyCode::KeyI && self.inspector_key_down {
+                    // Repeat or release of the shortcut press.
+                    if key_state == ElementState::Released {
+                        self.inspector_key_down = false;
+                    }
+                    return;
+                }
+                if code == KeyCode::KeyI && key_state == ElementState::Pressed && !repeat {
+                    let guest_loaded = matches!(
+                        self.runtime.snapshot().phase,
+                        RuntimePhase::Running | RuntimePhase::Paused
+                    );
+                    if is_inspector_shortcut(code, self.modifiers, guest_loaded) {
+                        self.inspector_key_down = true;
+                        self.toggle_inspector();
+                        return;
+                    }
                 }
                 match key_state {
                     ElementState::Pressed => {
@@ -450,6 +529,26 @@ impl App {
             .egui_ctx
             .tessellate(std::mem::take(&mut output.shapes), pixels_per_point);
         gpu.render(present, &output, &paint_jobs, pixels_per_point);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_shortcut_never_steals_game_keys() {
+        let primary = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
+        let none = ModifiersState::empty();
+        // Cmd+I (Ctrl+I) works while a guest runs; bare I goes
+        // to the guest then, and toggles only when idle.
+        assert!(is_inspector_shortcut(KeyCode::KeyI, primary, true));
+        assert!(is_inspector_shortcut(KeyCode::KeyI, primary, false));
+        assert!(!is_inspector_shortcut(KeyCode::KeyI, none, true));
+        assert!(is_inspector_shortcut(KeyCode::KeyI, none, false));
+        assert!(!is_inspector_shortcut(KeyCode::KeyI, ModifiersState::SHIFT, false));
+        assert!(!is_inspector_shortcut(KeyCode::KeyI, primary | ModifiersState::SHIFT, true));
+        assert!(!is_inspector_shortcut(KeyCode::KeyJ, primary, true));
     }
 }
 

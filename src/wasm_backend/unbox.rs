@@ -3,7 +3,7 @@ use super::*;
 
 impl FC<'_> {
     pub(super) fn range(&mut self, e: &IrExpr) -> Option<IntRange> {
-        ranges::value_range(e, &mut self.local_ranges, self.const_vals)
+        ranges::value_range(e, &mut self.local_ranges, &self.ir.constants)
     }
 
     pub(super) fn emit_let(

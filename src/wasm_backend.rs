@@ -66,6 +66,7 @@ use std::collections::HashMap;
 
 mod ranges;
 mod unbox;
+use crate::iranges::unsigned_source;
 use ranges::IntRange;
 
 use wasm_encoder::{
@@ -10974,7 +10975,7 @@ fn emit_user_func_sized(
     };
     match func.kind {
         FuncKind::Loop(arity) => {
-            let invariants = ranges::loop_invariants(func, arity, const_vals);
+            let invariants = ranges::loop_invariants(func, arity, &ir.constants);
             if invariants.iter().any(Option::is_some) {
                 // Failed entry guards branch to the boxed loop below. Do not
                 // mutate parameters until all guards pass: unused non-integer
@@ -12817,25 +12818,6 @@ fn helper_reclaim() -> FB {
     f.end();
     f.local_get(0);
     f
-}
-
-/// Recognize the unsigned view produced by wasm2uplc. Only share an
-/// expression if reevaluating it cannot read or modify guest state.
-fn unsigned_source<'a>(cond: &'a IrExpr, yes: &IrExpr, no: &IrExpr) -> Option<&'a IrExpr> {
-    fn pure(e: &IrExpr) -> bool {
-        match e {
-            IrExpr::Var(_) | IrExpr::Fixnum(_) => true,
-            IrExpr::SaturatedBuiltin { builtin: Builtin::I32Add | Builtin::I32Sub | Builtin::I32Shl
-                | Builtin::I32Mul | Builtin::I32And | Builtin::I32Or | Builtin::I32Xor
-                | Builtin::I32ShrU | Builtin::I32Sar, args, .. } => args.iter().all(pure),
-            _ => false,
-        }
-    }
-    let IrExpr::SaturatedBuiltin { builtin: Builtin::LessThanInteger, args, .. } = cond else { return None };
-    let [x, IrExpr::Fixnum(0)] = args.as_slice() else { return None };
-    let IrExpr::SaturatedBuiltin { builtin: Builtin::AddInteger, args, .. } = yes else { return None };
-    let [y, IrExpr::Fixnum(4294967296)] = args.as_slice() else { return None };
-    (pure(x) && x == no && x == y).then_some(x)
 }
 
 fn helper_unsigned(h: Helpers) -> FB {

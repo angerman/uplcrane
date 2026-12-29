@@ -43,7 +43,7 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
-            show_inspector: true,
+            show_inspector: false,
             shader: ShaderMode::Pixel,
             clock: ClockMode::Native,
             muted: false,
@@ -60,6 +60,9 @@ impl Default for UiState {
 pub enum UiAction {
     OpenCartridge,
     OpenAsset,
+    /// Show or hide the inspector (the shell may resize the
+    /// window so the game area keeps its size).
+    ToggleInspector,
     TogglePause,
     Reset,
     StepOneTic,
@@ -264,34 +267,26 @@ fn toolbar(ui: &mut Ui, s: &mut UiState, loaded: bool, paused: bool, actions: &m
             actions.push(UiAction::Reset);
         }
         ui.add_space(SP_16);
-        ui.label(RichText::new("Display").color(TEXT_2));
         if let Some(mode) = segmented(
             ui,
             "shader",
             s.shader,
-            &[(ShaderMode::Pixel, "Pixel"), (ShaderMode::Crt, "CRT")],
+            &[
+                (ShaderMode::Pixel, "Pixel"),
+                (ShaderMode::Scanlines, "Scanlines"),
+                (ShaderMode::Crt, "CRT"),
+            ],
+            None,
         ) {
             s.shader = mode;
         }
-        ui.add_space(SP_16);
-        ui.label(RichText::new("Clock").color(TEXT_2));
-        if let Some(mode) = segmented(
-            ui,
-            "clock",
-            s.clock,
-            &[
-                (ClockMode::Native, "Native"),
-                (ClockMode::Hz35, "35 Hz"),
-                (ClockMode::Hz60, "60 Hz"),
-                (ClockMode::Uncapped, "Uncapped"),
-            ],
-        ) {
-            s.clock = mode;
-            actions.push(UiAction::SetClock(mode));
-        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if control(ui, "Inspector", Kind::Toggle(s.show_inspector), true, 0.0).clicked() {
-                s.show_inspector = !s.show_inspector;
+            let hint = if s.show_inspector { "Hide telemetry" } else { "Show telemetry" };
+            if control(ui, "Inspector", Kind::Toggle(s.show_inspector), true, 0.0)
+                .on_hover_text(format!("{hint} ({INSPECTOR_SHORTCUT})"))
+                .clicked()
+            {
+                actions.push(UiAction::ToggleInspector);
             }
             if control(ui, "Mute", Kind::Toggle(s.muted), true, 0.0).clicked() {
                 s.muted = !s.muted;
@@ -362,6 +357,7 @@ fn inspector(ui: &mut Ui, s: &mut UiState, state: &SharedState, actions: &mut Ve
             _ => "Running",
         };
         kv(ui, "Status", status);
+        clock_control(ui, s, actions);
         kv_num(ui, "Frame rate", &format!("{:.1} fps", t.fps));
         kv_num(ui, "Tic time", &fmt_ms(t.tick_ms));
         kv_num(ui, "Clock target", &fmt_hz(t.target_hz));
@@ -380,6 +376,28 @@ fn inspector(ui: &mut Ui, s: &mut UiState, state: &SharedState, actions: &mut Ve
     section(ui, "Deterministic Replay", false);
     replay_section(ui, s, t, phase, has_guest, actions);
     ui.add_space(SP_16);
+}
+
+/// Tic clock picker, full inspector width. Lives here rather
+/// than in the toolbar: it is a run setting, not a game control.
+fn clock_control(ui: &mut Ui, s: &mut UiState, actions: &mut Vec<UiAction>) {
+    ui.add_space(SP_4);
+    if let Some(mode) = segmented(
+        ui,
+        "clock",
+        s.clock,
+        &[
+            (ClockMode::Native, "Native"),
+            (ClockMode::Hz35, "35 Hz"),
+            (ClockMode::Hz60, "60 Hz"),
+            (ClockMode::Uncapped, "Uncapped"),
+        ],
+        Some(ui.available_width()),
+    ) {
+        s.clock = mode;
+        actions.push(UiAction::SetClock(mode));
+    }
+    ui.add_space(SP_4);
 }
 
 fn replay_section(
@@ -706,6 +724,13 @@ mod tests {
         );
         assert_eq!(drop_label(&drops), Some("Drop to open cartridge with asset"));
         assert_eq!(drop_label(&[PathBuf::from("notes.txt")]), None);
+    }
+
+    #[test]
+    fn starts_game_first_with_inspector_hidden() {
+        let s = UiState::default();
+        assert!(!s.show_inspector);
+        assert_eq!(s.shader, ShaderMode::Pixel);
     }
 
     #[test]

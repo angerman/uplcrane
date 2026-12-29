@@ -12,6 +12,7 @@ use uplcrane_player::zflat::{PackOptions, pack_zflat};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ShaderArg {
     Pixel,
+    Scanlines,
     Crt,
 }
 
@@ -137,6 +138,7 @@ fn main() -> ExitCode {
 
     let shader = cli.shader.map(|s| match s {
         ShaderArg::Pixel => uplcrane_player::gpu::ShaderMode::Pixel,
+        ShaderArg::Scanlines => uplcrane_player::gpu::ShaderMode::Scanlines,
         ShaderArg::Crt => uplcrane_player::gpu::ShaderMode::Crt,
     });
     match uplcrane_player::gui::run_gui(
@@ -275,6 +277,19 @@ mod tests {
         assert!(cli.verify_replay);
         assert_eq!(cli.shader, Some(ShaderArg::Crt));
         assert_eq!(cli.clock, Some(ClockArg::Hz60));
+    }
+
+    #[test]
+    fn parses_every_shader_mode() {
+        for (name, want) in [
+            ("pixel", ShaderArg::Pixel),
+            ("scanlines", ShaderArg::Scanlines),
+            ("crt", ShaderArg::Crt),
+        ] {
+            let cli = Cli::try_parse_from(["uplcrane-player", "--shader", name]).unwrap();
+            assert_eq!(cli.shader, Some(want));
+        }
+        assert!(Cli::try_parse_from(["uplcrane-player", "--shader", "blur"]).is_err());
     }
 
     #[test]

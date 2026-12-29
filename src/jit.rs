@@ -24,13 +24,15 @@ use crate::baseline_jit::{
 };
 use crate::flat_ast::FlatAst;
 use crate::ir::{
-    FuncId, FuncKind, IrExpr, IrFunc, IrModule, ReadbackInfo, VarRef, lower_program,
+    ConstId, FuncId, FuncKind, IrExpr, IrFunc, IrModule, ReadbackInfo, VarRef, lower_program,
 };
+use crate::iranges::{self, IntRange};
 use crate::runtime::{
     CLOSURE_HEADER_SIZE, CONSTR_HEADER_SIZE, CTX_OFF_BUMP_END, CTX_OFF_BUMP_PTR,
     CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_LINEAR_MEM_BASE, CTX_OFF_LINEAR_MEM_LEN,
     CTX_OFF_MEM_BUDGET, ClosureObj, DELAY_HEADER_SIZE,
-    HEAP_ARRAY, HEAP_BYTESTRING, HEAP_CONSTR, HEAP_LIST, ListObj, RuntimeCtx, SLICE_OFF_DATA_PTR,
+    HEAP_ARRAY, HEAP_BYTESTRING, HEAP_CONSTR, HEAP_LIST, ListObj,
+    RuntimeCtx, SLICE_OFF_DATA_PTR,
     SLICE_OFF_LEN, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK, VAL_ERR, VAL_FALSE, VAL_TRUE,
     VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1, rt_builtin_2, rt_builtin_3,
     rt_builtin_4, rt_builtin_6, rt_case_coerce, rt_const, rt_error, rt_force_slow, rt_make_builtin,
@@ -41,6 +43,21 @@ use crate::runtime::{
 pub enum OptLevel {
     None,
     Speed,
+}
+
+/// Outcome of the proven-fixnum fast path in `FnCompiler`.
+enum ProvenEmit {
+    NotProven,
+    Diverged,
+    RawInt(cranelift_codegen::ir::Value),
+    Tagged(cranelift_codegen::ir::Value),
+}
+
+/// Outcome of fusing a comparison condition into a branch predicate.
+enum CondEmit {
+    NotProven,
+    Diverged,
+    Pred(cranelift_codegen::ir::Value),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1058,6 +1075,7 @@ unsafe extern "C" fn rt_lazy_compile(inner_ptr: usize, func_id: u64) -> usize {
         track_budget,
         lazy_ctx,
         None,
+        &ir_arc.constants,
     )
     .expect("lazy function compilation failed");
     let code_len = obj.code.len();
@@ -1300,6 +1318,7 @@ fn compile_with_isa(
             config.track_budget,
             None,
             clif_dump.as_mut(),
+            &ir.constants,
         )?;
         objs.push(obj);
     }
@@ -1429,6 +1448,7 @@ fn compile_lazy_with_isa(
             config.track_budget,
             Some((code_table_ptr, inner_ptr)),
             None,
+            &ir.constants,
         )?;
         let cg = t_cg.elapsed();
 
@@ -1723,6 +1743,7 @@ fn compile_ir_func(
     track_budget: bool,
     lazy_ctx: Option<(usize, usize)>,
     clif_dump: Option<&mut String>,
+    constants: &[Constant],
 ) -> Result<CompiledObj, JitCompileError> {
     ctx.clear();
     match ir_func.kind {
@@ -1753,13 +1774,36 @@ fn compile_ir_func(
     for _ in 0..ir_func.num_locals {
         locals.push(builder.declare_var(types::I64));
     }
-    let loop_header = match ir_func.kind {
+    // Linear-memory base/len are immutable from the guest's point of view: no
+    // guest builtin resizes memory (only the host `resize_linear_mem` API
+    // does, between executions). Hoisting them to SSA values at entry lets
+    // Cranelift keep them in registers across hot loops instead of reloading
+    // them on every `MemLoad*`/`MemStore*`.
+    let trusted = MemFlags::trusted();
+    let mem_base = builder
+        .ins()
+        .load(types::I64, trusted, ctx_val, CTX_OFF_LINEAR_MEM_BASE);
+    let mem_len = builder
+        .ins()
+        .load(types::I64, trusted, ctx_val, CTX_OFF_LINEAR_MEM_LEN);
+
+    enum LoopSetup {
+        None,
+        Single(cranelift_codegen::ir::Block),
+        Dual {
+            raw: cranelift_codegen::ir::Block,
+            boxed: cranelift_codegen::ir::Block,
+            param_raw: Vec<bool>,
+            invariants: Vec<Option<IntRange>>,
+        },
+    }
+    let loop_setup = match ir_func.kind {
         FuncKind::Closure => {
             let arg = builder.block_params(entry_block)[2];
             if let Some(param_id) = ir_func.param {
                 builder.def_var(locals[param_id as usize], arg);
             }
-            None
+            LoopSetup::None
         }
         FuncKind::CaseTarget(arity) => {
             let fields_ptr = builder.block_params(entry_block)[2];
@@ -1768,26 +1812,114 @@ fn compile_ir_func(
                 let f = builder.ins().load(types::I64, flags, fields_ptr, (j * 8) as i32);
                 builder.def_var(locals[j], f);
             }
-            None
+            LoopSetup::None
         }
         FuncKind::Loop(arity) => {
-            let init_vals: Vec<BlockArg> = (0..arity)
-                .map(|j| BlockArg::Value(builder.block_params(entry_block)[2 + j]))
-                .collect();
-            let lh = builder.create_block();
-            for _ in 0..arity {
-                builder.append_block_param(lh, types::I64);
+            let invariants = iranges::loop_invariants(ir_func, arity, constants);
+            if !invariants.iter().any(Option::is_some) {
+                let init_vals: Vec<BlockArg> = (0..arity)
+                    .map(|j| BlockArg::Value(builder.block_params(entry_block)[2 + j]))
+                    .collect();
+                let lh = builder.create_block();
+                for _ in 0..arity {
+                    builder.append_block_param(lh, types::I64);
+                }
+                builder.ins().jump(lh, &init_vals);
+                builder.switch_to_block(lh);
+                for j in 0..arity {
+                    let p = builder.block_params(lh)[j];
+                    builder.def_var(locals[j], p);
+                }
+                LoopSetup::Single(lh)
+            } else {
+                // Dual-loop: a branchless raw-i64 fast loop plus a fully
+                // boxed fallback loop. Entry guards establish the raw facts;
+                // every backedge preserves them by construction of the
+                // greatest-fixed-point invariants.
+                let param_raw: Vec<bool> =
+                    invariants.iter().map(Option::is_some).collect();
+                let raw_h = builder.create_block();
+                let boxed_h = builder.create_block();
+                for _ in 0..arity {
+                    builder.append_block_param(raw_h, types::I64);
+                    builder.append_block_param(boxed_h, types::I64);
+                }
+                let tagged: Vec<cranelift_codegen::ir::Value> = (0..arity)
+                    .map(|j| builder.block_params(entry_block)[2 + j])
+                    .collect();
+                let tagged_args: Vec<BlockArg> =
+                    tagged.iter().map(|&t| BlockArg::Value(t)).collect();
+                // Entry guards, emitted inline in the entry block: any raw
+                // param that is not a fixnum in its invariant range diverts
+                // to the boxed loop with the original tagged values.
+                let mut raws: Vec<Option<cranelift_codegen::ir::Value>> =
+                    vec![None; arity];
+                for (j, inv) in invariants.iter().enumerate() {
+                    let Some(inv) = inv else { continue };
+                    let t = tagged[j];
+                    let is_odd = builder.ins().band_imm(t, 1);
+                    let is_fix = builder.ins().icmp_imm(IntCC::Equal, is_odd, 0);
+                    let raw = builder.ins().sshr_imm(t, 1);
+                    let in_lo =
+                        builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, inv.lo);
+                    let in_hi =
+                        builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, raw, inv.hi);
+                    let ok0 = builder.ins().band(is_fix, in_lo);
+                    let ok = builder.ins().band(ok0, in_hi);
+                    let cont = builder.create_block();
+                    builder.ins().brif(ok, cont, &[], boxed_h, &tagged_args);
+                    builder.switch_to_block(cont);
+                    builder.seal_block(cont);
+                    raws[j] = Some(raw);
+                }
+                let mixed: Vec<BlockArg> = tagged
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &t)| {
+                        BlockArg::Value(raws[j].unwrap_or(t))
+                    })
+                    .collect();
+                builder.ins().jump(raw_h, &mixed);
+                builder.switch_to_block(raw_h);
+                for j in 0..arity {
+                    let p = builder.block_params(raw_h)[j];
+                    builder.def_var(locals[j], p);
+                }
+                LoopSetup::Dual {
+                    raw: raw_h,
+                    boxed: boxed_h,
+                    param_raw,
+                    invariants,
+                }
             }
-            builder.ins().jump(lh, &init_vals);
-            builder.switch_to_block(lh);
-            for j in 0..arity {
-                let p = builder.block_params(lh)[j];
-                builder.def_var(locals[j], p);
-            }
-            Some(lh)
         }
-        FuncKind::Entry | FuncKind::Delay => None,
+        FuncKind::Entry | FuncKind::Delay => LoopSetup::None,
     };
+
+    let (loop_single, loop_raw, loop_boxed, loop_param_raw, init_ranges, in_raw_loop) =
+        match &loop_setup {
+            LoopSetup::None => (None, None, None, Vec::new(), vec![None; ir_func.num_locals as usize], false),
+            LoopSetup::Single(lh) => (
+                Some(*lh),
+                None,
+                None,
+                Vec::new(),
+                vec![None; ir_func.num_locals as usize],
+                false,
+            ),
+            LoopSetup::Dual {
+                raw,
+                boxed,
+                param_raw,
+                invariants,
+            } => {
+                let mut ranges = vec![None; ir_func.num_locals as usize];
+                for (j, inv) in invariants.iter().enumerate() {
+                    ranges[j] = *inv;
+                }
+                (None, Some(*raw), Some(*boxed), param_raw.clone(), ranges, true)
+            }
+        };
 
     let mut fc = FnCompiler {
         b: builder,
@@ -1799,7 +1931,15 @@ fn compile_ir_func(
         track_budget,
         pending_steps: 0,
         lazy_ctx,
-        loop_header,
+        constants,
+        local_ranges: init_ranges,
+        mem_base,
+        mem_len,
+        loop_single,
+        loop_raw,
+        loop_boxed,
+        loop_param_raw,
+        in_raw_loop,
         closure_sig_ref,
         delay_sig_ref,
         loop_sig_refs: HashMap::new(),
@@ -1810,12 +1950,44 @@ fn compile_ir_func(
         oob_block: None,
     };
 
-    if let Some(res) = fc.emit_expr(&ir_func.body, true) {
-        fc.flush_steps();
-        fc.b.ins().return_(&[res]);
-    }
-    if let Some(lh) = fc.loop_header {
-        fc.b.seal_block(lh);
+    match loop_setup {
+        LoopSetup::Dual { boxed, .. } => {
+            if let Some(res) = fc.emit_expr(&ir_func.body, true) {
+                fc.flush_steps();
+                fc.b.ins().return_(&[res]);
+            }
+            if let Some(raw_h) = fc.loop_raw {
+                fc.b.seal_block(raw_h);
+            }
+            // Boxed fallback loop, fully tagged.
+            fc.b.switch_to_block(boxed);
+            // Rebind loop params to the boxed (tagged) header values.
+            let arity = match ir_func.kind {
+                FuncKind::Loop(a) => a,
+                _ => 0,
+            };
+            for j in 0..arity {
+                let p = fc.b.block_params(boxed)[j];
+                let var = fc.locals[j];
+                fc.b.def_var(var, p);
+            }
+            fc.local_ranges = vec![None; ir_func.num_locals as usize];
+            fc.in_raw_loop = false;
+            if let Some(res) = fc.emit_expr(&ir_func.body, true) {
+                fc.flush_steps();
+                fc.b.ins().return_(&[res]);
+            }
+            fc.b.seal_block(boxed);
+        }
+        _ => {
+            if let Some(res) = fc.emit_expr(&ir_func.body, true) {
+                fc.flush_steps();
+                fc.b.ins().return_(&[res]);
+            }
+            if let Some(lh) = fc.loop_single {
+                fc.b.seal_block(lh);
+            }
+        }
     }
 
     fc.finish();
@@ -1856,7 +2028,23 @@ struct FnCompiler<'a> {
     track_budget: bool,
     pending_steps: i64,
     lazy_ctx: Option<(usize, usize)>,
-    loop_header: Option<cranelift_codegen::ir::Block>,
+    constants: &'a [Constant],
+    /// Proven raw-i64 facts per local: `Some` means the Cranelift variable
+    /// currently holds an UNBOXED fixnum payload (tagged ABI uses must
+    /// re-tag with `ishl 1`); `None` means it holds a tagged `Val`.
+    local_ranges: Vec<Option<IntRange>>,
+    /// Linear-memory base/len hoisted to SSA values at function entry.
+    mem_base: cranelift_codegen::ir::Value,
+    mem_len: cranelift_codegen::ir::Value,
+    /// Single (fully tagged) loop header, when no invariant is proven.
+    loop_single: Option<cranelift_codegen::ir::Block>,
+    /// Dual-loop headers: raw (unboxed params) and boxed (tagged params).
+    loop_raw: Option<cranelift_codegen::ir::Block>,
+    loop_boxed: Option<cranelift_codegen::ir::Block>,
+    /// Per-param representation expected by the loop headers.
+    loop_param_raw: Vec<bool>,
+    /// Whether the body version currently being emitted is the raw one.
+    in_raw_loop: bool,
     closure_sig_ref: SigRef,
     delay_sig_ref: SigRef,
     loop_sig_refs: HashMap<usize, SigRef>,
@@ -2127,6 +2315,7 @@ impl<'a> FnCompiler<'a> {
 
         let fast_blk = self.b.create_block();
         let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
         let merge_blk = self.b.create_block();
         self.b.append_block_param(merge_blk, types::I64);
 
@@ -2152,12 +2341,800 @@ impl<'a> FnCompiler<'a> {
 
     fn emit_var_ref(&mut self, v: VarRef) -> cranelift_codegen::ir::Value {
         match v {
+            // A proven local holds a raw payload; the tagged ABI re-tags it.
+            VarRef::Local(id) if self.local_ranges[id as usize].is_some() => {
+                let raw = self.b.use_var(self.locals[id as usize]);
+                self.b.ins().ishl_imm(raw, 1)
+            }
             VarRef::Local(id) => self.b.use_var(self.locals[id as usize]),
             VarRef::Env(slot) => {
                 let flags = MemFlags::trusted();
                 self.b.ins().load(types::I64, flags, self.env_val, (slot * 8) as i32)
             }
         }
+    }
+
+    fn emit_const_tagged(&mut self, id: ConstId) -> cranelift_codegen::ir::Value {
+        self.add_steps(1);
+        let fref = self.rt_ref(RtHelper::Const, 2, true);
+        let idx_v = self.b.ins().iconst(types::I64, id as i64);
+        let call = self.b.ins().call(fref, &[self.ctx_val, idx_v]);
+        self.b.inst_results(call)[0]
+    }
+
+    #[inline]
+    fn range_of(&mut self, e: &IrExpr) -> Option<IntRange> {
+        iranges::value_range(e, &mut self.local_ranges, self.constants)
+    }
+
+    /// Raw fixnum payload of an integer constant, when it is one.
+    fn const_raw(&self, id: ConstId) -> Option<i64> {
+        self.constants
+            .get(id as usize)
+            .and_then(iranges::const_range)
+            .and_then(|r| (r.lo == r.hi).then_some(r.lo))
+    }
+
+    fn emit_let(
+        &mut self,
+        local: u32,
+        rhs: &IrExpr,
+        body: &IrExpr,
+        steps: u32,
+        in_tail: bool,
+        want_raw: bool,
+    ) -> Option<cranelift_codegen::ir::Value> {
+        let r = self.range_of(rhs);
+        let rhs_val = if r.is_some() {
+            self.emit_raw_expr(rhs)?
+        } else {
+            self.emit_expr(rhs, false)?
+        };
+        self.add_steps(steps as i64);
+        self.b.def_var(self.locals[local as usize], rhs_val);
+        let old = std::mem::replace(&mut self.local_ranges[local as usize], r);
+        let res = if want_raw {
+            self.emit_raw_expr(body)
+        } else {
+            self.emit_expr(body, in_tail)
+        };
+        self.local_ranges[local as usize] = old;
+        res
+    }
+
+    /// Emit an expression known (by the caller's proof) to evaluate to a
+    /// fixnum, leaving its UNBOXED payload. Mirrors the WASM backend's raw
+    /// emission: unsupported producers run the full boxed implementation
+    /// (preserving every trap) and are unboxed afterwards.
+    fn emit_raw_expr(&mut self, e: &IrExpr) -> Option<cranelift_codegen::ir::Value> {
+        match e {
+            IrExpr::Var(VarRef::Local(i)) if self.local_ranges[*i as usize].is_some() => {
+                self.add_steps(1);
+                Some(self.b.use_var(self.locals[*i as usize]))
+            }
+            IrExpr::Fixnum(n) => {
+                self.add_steps(1);
+                Some(self.b.ins().iconst(types::I64, n.wrapping_shl(1) >> 1))
+            }
+            IrExpr::Const(id) => {
+                if let Some(raw) = self.const_raw(*id) {
+                    self.add_steps(1);
+                    Some(self.b.ins().iconst(types::I64, raw))
+                } else {
+                    let v = self.emit_const_tagged(*id);
+                    // Caller holds a fixnum proof; step accounting is the
+                    // single tagged-const step inside `emit_const_tagged`.
+                    Some(self.b.ins().sshr_imm(v, 1))
+                }
+            }
+            IrExpr::Let {
+                local,
+                rhs,
+                body,
+                steps,
+            } => self.emit_let(*local, rhs, body, *steps, false, true),
+            IrExpr::AddSteps { steps, inner } => {
+                self.add_steps(*steps as i64);
+                self.emit_raw_expr(inner)
+            }
+            IrExpr::IfThenElse {
+                cond,
+                then_branch,
+                else_branch,
+                steps,
+            } => {
+                // wasm2uplc's unsigned conversion: zero branches, zero tags.
+                // Disabled under budget tracking so path-dependent literal,
+                // branch, and addition step/budget charges stay exact.
+                if !self.track_budget {
+                    if let Some(x) = iranges::unsigned_source(cond, then_branch, else_branch) {
+                        if self.range_of(x).is_some_and(|r| IntRange::I32.contains(r)) {
+                            let raw = self.emit_raw_expr(x)?;
+                            let w32 = self.b.ins().ireduce(types::I32, raw);
+                            return Some(self.b.ins().uextend(types::I64, w32));
+                        }
+                    }
+                }
+                // Fused predicate when the condition is a proven integer
+                // comparison; otherwise full `Bool` discrimination (with the
+                // type-error arm), exactly like the tagged path.
+                enum RawCond {
+                    Fused(cranelift_codegen::ir::Value),
+                    Bool(cranelift_codegen::ir::Value),
+                }
+                let cond_v = match self.raw_condition(cond) {
+                    CondEmit::Pred(pred) => RawCond::Fused(pred),
+                    CondEmit::Diverged => return None,
+                    CondEmit::NotProven => RawCond::Bool(self.emit_expr(cond, false)?),
+                };
+                let (b_cpu, b_mem) = cost::builtin_cost(Builtin::IfThenElse);
+                let total_steps = self.take_steps() + (*steps as i64);
+                if self.track_budget {
+                    self.emit_charge_budget(
+                        total_steps * cost::STEP_CPU + b_cpu,
+                        total_steps * cost::STEP_MEM + b_mem,
+                    );
+                }
+                let then_blk = self.b.create_block();
+                let else_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                match cond_v {
+                    RawCond::Fused(pred) => {
+                        self.b.ins().brif(pred, then_blk, &[], else_blk, &[]);
+                    }
+                    RawCond::Bool(c_val) => {
+                        let check_false_blk = self.b.create_block();
+                        let err_blk = self.b.create_block();
+                        let is_true =
+                            self.b.ins().icmp_imm(IntCC::Equal, c_val, VAL_TRUE as i64);
+                        self.b
+                            .ins()
+                            .brif(is_true, then_blk, &[], check_false_blk, &[]);
+                        self.b.switch_to_block(check_false_blk);
+                        self.b.seal_block(check_false_blk);
+                        let is_false =
+                            self.b.ins().icmp_imm(IntCC::Equal, c_val, VAL_FALSE as i64);
+                        self.b.ins().brif(is_false, else_blk, &[], err_blk, &[]);
+                        self.b.switch_to_block(err_blk);
+                        self.b.seal_block(err_blk);
+                        self.emit_type_error(1);
+                    }
+                }
+                self.b.switch_to_block(then_blk);
+                self.b.seal_block(then_blk);
+                let mut merged = false;
+                if let Some(v) = self.emit_raw_expr(then_branch) {
+                    self.flush_steps();
+                    self.b.ins().jump(merge_blk, &[BlockArg::Value(v)]);
+                    merged = true;
+                }
+                self.b.switch_to_block(else_blk);
+                self.b.seal_block(else_blk);
+                if let Some(v) = self.emit_raw_expr(else_branch) {
+                    self.flush_steps();
+                    self.b.ins().jump(merge_blk, &[BlockArg::Value(v)]);
+                    merged = true;
+                }
+                self.b.seal_block(merge_blk);
+                if merged {
+                    self.b.switch_to_block(merge_blk);
+                    Some(self.b.block_params(merge_blk)[0])
+                } else {
+                    None
+                }
+            }
+            IrExpr::SaturatedBuiltin {
+                builtin,
+                args,
+                steps,
+            } => match self.emit_proven_saturated(*builtin, args, *steps) {
+                ProvenEmit::RawInt(raw) => Some(raw),
+                ProvenEmit::Tagged(v) => Some(self.b.ins().sshr_imm(v, 1)),
+                ProvenEmit::Diverged => None,
+                ProvenEmit::NotProven => {
+                    let v = self.emit_expr(e, false)?;
+                    Some(self.b.ins().sshr_imm(v, 1))
+                }
+            },
+            _ => {
+                // Shared fallback (also used for backedge args covered by a
+                // loop invariant): full boxed evaluation, then unbox. The
+                // caller's proof guarantees the result is a fixnum.
+                let v = self.emit_expr(e, false)?;
+                Some(self.b.ins().sshr_imm(v, 1))
+            }
+        }
+    }
+
+    /// Fuse an integer comparison into a branch predicate, skipping the
+    /// `Bool` materialization and the tag diamond. Probing is side-effect free
+    /// on `CondEmit::NotProven`; operand divergence returns `CondEmit::Diverged`
+    /// so callers never retry into a terminated block.
+    fn raw_condition(&mut self, cond: &IrExpr) -> CondEmit {
+        let mut cur = cond;
+        let mut wrapper_steps: i64 = 0;
+        while let IrExpr::AddSteps { steps, inner } = cur {
+            wrapper_steps += *steps as i64;
+            cur = inner;
+        }
+        match cur {
+            IrExpr::SaturatedBuiltin { builtin, args, steps }
+                if matches!(
+                    builtin,
+                    Builtin::EqualsInteger
+                        | Builtin::LessThanInteger
+                        | Builtin::LessThanEqualsInteger
+                ) && args.len() == 2 =>
+            {
+                let (ar, br) = (self.range_of(&args[0]), self.range_of(&args[1]));
+                if ar.is_none() || br.is_none() {
+                    return CondEmit::NotProven;
+                }
+                self.add_steps(wrapper_steps);
+                let Some(a) = self.emit_raw_expr(&args[0]) else {
+                    return CondEmit::Diverged;
+                };
+                let Some(b) = self.emit_raw_expr(&args[1]) else {
+                    return CondEmit::Diverged;
+                };
+                let (b_cpu, b_mem) = cost::builtin_cost(*builtin);
+                let total_steps = self.take_steps() + (*steps as i64);
+                if self.track_budget {
+                    self.emit_charge_budget(
+                        total_steps * cost::STEP_CPU + b_cpu,
+                        total_steps * cost::STEP_MEM + b_mem,
+                    );
+                }
+                let cc = match builtin {
+                    Builtin::EqualsInteger => IntCC::Equal,
+                    Builtin::LessThanInteger => IntCC::SignedLessThan,
+                    _ => IntCC::SignedLessThanOrEqual,
+                };
+                CondEmit::Pred(self.b.ins().icmp(cc, a, b))
+            }
+            _ => CondEmit::NotProven,
+        }
+    }
+
+    /// Branchless raw evaluation for fully proven builtins. Distinguishes
+    /// raw fixnums, already-tagged non-fixnum results (`Bool`/`Unit`),
+    /// divergence (a sub-expression trapped), and non-proven fallbacks.
+    fn emit_proven_saturated(
+        &mut self,
+        b_kind: Builtin,
+        args: &[IrExpr],
+        steps: u32,
+    ) -> ProvenEmit {
+        match b_kind {
+            Builtin::AddInteger | Builtin::SubtractInteger | Builtin::MultiplyInteger => {
+                if args.len() != 2 {
+                    return ProvenEmit::NotProven;
+                }
+                let rs = [self.range_of(&args[0]), self.range_of(&args[1])];
+                if rs.iter().any(Option::is_none)
+                    || iranges::builtin_range(b_kind, &rs).is_none()
+                {
+                    return ProvenEmit::NotProven;
+                }
+                let Some(a) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                let Some(b) = self.emit_raw_expr(&args[1]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                ProvenEmit::RawInt(match b_kind {
+                    Builtin::AddInteger => self.b.ins().iadd(a, b),
+                    Builtin::SubtractInteger => self.b.ins().isub(a, b),
+                    _ => self.b.ins().imul(a, b),
+                })
+            }
+            Builtin::EqualsInteger
+            | Builtin::LessThanInteger
+            | Builtin::LessThanEqualsInteger => {
+                if args.len() != 2 {
+                    return ProvenEmit::NotProven;
+                }
+                let (ar, br) = (self.range_of(&args[0]), self.range_of(&args[1]));
+                if ar.is_none() || br.is_none() {
+                    return ProvenEmit::NotProven;
+                }
+                let Some(a) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                let Some(b) = self.emit_raw_expr(&args[1]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                let cc = match b_kind {
+                    Builtin::EqualsInteger => IntCC::Equal,
+                    Builtin::LessThanInteger => IntCC::SignedLessThan,
+                    _ => IntCC::SignedLessThanOrEqual,
+                };
+                let cmp = self.b.ins().icmp(cc, a, b);
+                let t_val = self.b.ins().iconst(types::I64, VAL_TRUE as i64);
+                let f_val = self.b.ins().iconst(types::I64, VAL_FALSE as i64);
+                ProvenEmit::Tagged(self.b.ins().select(cmp, t_val, f_val))
+            }
+            Builtin::I32Add
+            | Builtin::I32Sub
+            | Builtin::I32Mul
+            | Builtin::I32And
+            | Builtin::I32Or
+            | Builtin::I32Xor
+            | Builtin::I32Shl
+            | Builtin::I32ShrU
+            | Builtin::I32Sar => {
+                if args.len() != 2 {
+                    return ProvenEmit::NotProven;
+                }
+                let rs = [self.range_of(&args[0]), self.range_of(&args[1])];
+                if rs.iter().any(Option::is_none)
+                    || iranges::builtin_range(b_kind, &rs).is_none()
+                {
+                    return ProvenEmit::NotProven;
+                }
+                let Some(a) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                let Some(b) = self.emit_raw_expr(&args[1]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                let a32 = self.b.ins().ireduce(types::I32, a);
+                let b32 = self.b.ins().ireduce(types::I32, b);
+                let r32 = match b_kind {
+                    Builtin::I32Add => self.b.ins().iadd(a32, b32),
+                    Builtin::I32Sub => self.b.ins().isub(a32, b32),
+                    Builtin::I32Mul => self.b.ins().imul(a32, b32),
+                    Builtin::I32And => self.b.ins().band(a32, b32),
+                    Builtin::I32Or => self.b.ins().bor(a32, b32),
+                    Builtin::I32Xor => self.b.ins().bxor(a32, b32),
+                    Builtin::I32Shl => {
+                        let sh = self.b.ins().band_imm(b32, 31);
+                        self.b.ins().ishl(a32, sh)
+                    }
+                    Builtin::I32ShrU => {
+                        let sh = self.b.ins().band_imm(b32, 31);
+                        self.b.ins().ushr(a32, sh)
+                    }
+                    _ => {
+                        let sh = self.b.ins().band_imm(b32, 31);
+                        self.b.ins().sshr(a32, sh)
+                    }
+                };
+                // Raw i32 result sign-extended; caller re-tags if needed.
+                ProvenEmit::RawInt(self.b.ins().sextend(types::I64, r32))
+            }
+            Builtin::FixedMul16 => {
+                if args.len() != 2 {
+                    return ProvenEmit::NotProven;
+                }
+                let rs = [self.range_of(&args[0]), self.range_of(&args[1])];
+                if rs.iter().any(Option::is_none)
+                    || iranges::builtin_range(b_kind, &rs).is_none()
+                {
+                    return ProvenEmit::NotProven;
+                }
+                let Some(a) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                let Some(b) = self.emit_raw_expr(&args[1]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                let a32 = self.b.ins().ireduce(types::I32, a);
+                let b32 = self.b.ins().ireduce(types::I32, b);
+                let a64 = self.b.ins().sextend(types::I64, a32);
+                let b64 = self.b.ins().sextend(types::I64, b32);
+                let prod = self.b.ins().imul(a64, b64);
+                let shifted = self.b.ins().sshr_imm(prod, 16);
+                let r32 = self.b.ins().ireduce(types::I32, shifted);
+                ProvenEmit::RawInt(self.b.ins().sextend(types::I64, r32))
+            }
+            _ => {
+                let addr_range = args.first().and_then(|a| self.range_of(a));
+                self.emit_proven_guarded(b_kind, args, steps, addr_range)
+            }
+        }
+    }
+
+    /// Proven but guard-needing builtins: `I32Div*`, `FixedDiv16`, `MemLoad*`
+    /// (<= 32-bit, always fixnum), `MemStore*`. All operands/addresses are
+    /// proven fixnums, so the tag diamond is skipped; only semantic guards
+    /// (division by zero, saturation, guest bounds) remain, each diverting to
+    /// a cold slow block that runs the exact boxed implementation.
+    fn emit_proven_guarded(
+        &mut self,
+        b_kind: Builtin,
+        args: &[IrExpr],
+        steps: u32,
+        addr_range: Option<IntRange>,
+    ) -> ProvenEmit {
+        match b_kind {
+            Builtin::I32DivS | Builtin::I32DivU | Builtin::I32RemS | Builtin::I32RemU => {
+                if args.len() != 2 {
+                    return ProvenEmit::NotProven;
+                }
+                let rs = [self.range_of(&args[0]), self.range_of(&args[1])];
+                if rs.iter().any(Option::is_none)
+                    || iranges::builtin_range(b_kind, &rs).is_none()
+                {
+                    return ProvenEmit::NotProven;
+                }
+                let (ar, br) = (rs[0].unwrap(), rs[1].unwrap());
+                let Some(a) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                let Some(b) = self.emit_raw_expr(&args[1]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                let a32 = self.b.ins().ireduce(types::I32, a);
+                let b32 = self.b.ins().ireduce(types::I32, b);
+                // Fully branchless only when `b32` (after i32 reduction!)
+                // is guaranteed non-zero and signed MIN/-1 is excluded.
+                let b_fits_word = IntRange::I32.contains(br) || IntRange::U32.contains(br);
+                let no_zero = b_fits_word && (br.lo > 0 || br.hi < 0);
+                let signed = matches!(b_kind, Builtin::I32DivS | Builtin::I32RemS);
+                let min_edge = signed
+                    && (!IntRange::I32.contains(ar)
+                        || (ar.lo <= i32::MIN as i64 && ar.hi >= i32::MIN as i64))
+                    && (!IntRange::I32.contains(br) || (br.lo <= -1 && br.hi >= -1));
+                if no_zero && !min_edge {
+                    let r32 = match b_kind {
+                        Builtin::I32DivS => self.b.ins().sdiv(a32, b32),
+                        Builtin::I32DivU => self.b.ins().udiv(a32, b32),
+                        Builtin::I32RemS => self.b.ins().srem(a32, b32),
+                        _ => self.b.ins().urem(a32, b32),
+                    };
+                    let e = self.b.ins().sextend(types::I64, r32);
+                    return ProvenEmit::RawInt(e);
+                }
+                let b_nz = self.b.ins().icmp_imm(IntCC::NotEqual, b32, 0);
+                let fast_ok = if min_edge {
+                    let is_min = self.b.ins().icmp_imm(IntCC::Equal, a32, i32::MIN as i64);
+                    let is_m1 = self.b.ins().icmp_imm(IntCC::Equal, b32, -1);
+                    let bad = self.b.ins().band(is_min, is_m1);
+                    let not_bad = self.b.ins().bxor_imm(bad, 1);
+                    self.b.ins().band(b_nz, not_bad)
+                } else {
+                    b_nz
+                };
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let r32 = match b_kind {
+                    Builtin::I32DivS => self.b.ins().sdiv(a32, b32),
+                    Builtin::I32DivU => self.b.ins().udiv(a32, b32),
+                    Builtin::I32RemS => self.b.ins().srem(a32, b32),
+                    _ => self.b.ins().urem(a32, b32),
+                };
+                let enc = self.b.ins().sextend(types::I64, r32);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(enc)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                self.flush_steps();
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                // Slow path needs tagged operands: re-tag the raw values.
+                let at = self.b.ins().ishl_imm(a, 1);
+                let bt = self.b.ins().ishl_imm(b, 1);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, at, bt]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                let slow_raw = self.b.ins().sshr_imm(slow_res, 1);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_raw)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                ProvenEmit::RawInt(self.b.block_params(merge_blk)[0])
+            }
+            Builtin::FixedDiv16 => {
+                if args.len() != 2 {
+                    return ProvenEmit::NotProven;
+                }
+                let rs = [self.range_of(&args[0]), self.range_of(&args[1])];
+                if rs.iter().any(Option::is_none)
+                    || iranges::builtin_range(b_kind, &rs).is_none()
+                {
+                    return ProvenEmit::NotProven;
+                }
+                let Some(a) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                let Some(b) = self.emit_raw_expr(&args[1]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                // Bit-for-bit the tagged fast path's computation, minus the
+                // tag diamond. Proven fixnum operands never take the slow
+                // path there either, so neither do they here.
+                let a32 = self.b.ins().ireduce(types::I32, a);
+                let b32 = self.b.ins().ireduce(types::I32, b);
+                let a64 = self.b.ins().sextend(types::I64, a32);
+                let b64 = self.b.ins().sextend(types::I64, b32);
+                let sat_blk = self.b.create_block();
+                let norm_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                let a_neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, a64, 0);
+                let a_abs = {
+                    let n = self.b.ins().ineg(a64);
+                    self.b.ins().select(a_neg, n, a64)
+                };
+                let b_neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, b64, 0);
+                let b_abs = {
+                    let n = self.b.ins().ineg(b64);
+                    self.b.ins().select(b_neg, n, b64)
+                };
+                let lhs = self.b.ins().ushr_imm(a_abs, 14);
+                let cond_sat =
+                    self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, lhs, b_abs);
+                self.b.ins().brif(cond_sat, sat_blk, &[], norm_blk, &[]);
+                self.b.switch_to_block(sat_blk);
+                self.b.seal_block(sat_blk);
+                let xor64 = {
+                    let x = self.b.ins().bxor(a32, b32);
+                    self.b.ins().sextend(types::I64, x)
+                };
+                let sign_neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, xor64, 0);
+                let sat_min = self.b.ins().iconst(types::I64, i32::MIN as i64);
+                let sat_max = self.b.ins().iconst(types::I64, i32::MAX as i64);
+                let sat_val = self.b.ins().select(sign_neg, sat_min, sat_max);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(sat_val)]);
+                self.b.switch_to_block(norm_blk);
+                self.b.seal_block(norm_blk);
+                let shifted = self.b.ins().ishl_imm(a64, 16);
+                let q = self.b.ins().sdiv(shifted, b64);
+                let r32 = self.b.ins().ireduce(types::I32, q);
+                let norm_enc = self.b.ins().sextend(types::I64, r32);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(norm_enc)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                ProvenEmit::RawInt(self.b.block_params(merge_blk)[0])
+            }
+            Builtin::MemLoadI8
+            | Builtin::MemLoadU8
+            | Builtin::MemLoadI16
+            | Builtin::MemLoadU16
+            | Builtin::MemLoadI32
+            | Builtin::MemLoadU32 => {
+                if args.len() != 1 || addr_range.is_none() {
+                    return ProvenEmit::NotProven;
+                }
+                let width: i64 = match b_kind {
+                    Builtin::MemLoadI8 | Builtin::MemLoadU8 => 1,
+                    Builtin::MemLoadI16 | Builtin::MemLoadU16 => 2,
+                    _ => 4,
+                };
+                let Some(raw) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                let end = self.b.ins().iadd_imm(raw, width);
+                let raw_nn = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
+                let in_bounds = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, end, self.mem_len);
+                let fast_ok = self.b.ins().band(raw_nn, in_bounds);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let addr = self.b.ins().iadd(self.mem_base, raw);
+                let flags = MemFlags::new();
+                let raw_val = match b_kind {
+                    Builtin::MemLoadI8 => {
+                        let v = self.b.ins().load(types::I8, flags, addr, 0);
+                        self.b.ins().sextend(types::I64, v)
+                    }
+                    Builtin::MemLoadU8 => {
+                        let v = self.b.ins().load(types::I8, flags, addr, 0);
+                        self.b.ins().uextend(types::I64, v)
+                    }
+                    Builtin::MemLoadI16 => {
+                        let v = self.b.ins().load(types::I16, flags, addr, 0);
+                        self.b.ins().sextend(types::I64, v)
+                    }
+                    Builtin::MemLoadU16 => {
+                        let v = self.b.ins().load(types::I16, flags, addr, 0);
+                        self.b.ins().uextend(types::I64, v)
+                    }
+                    Builtin::MemLoadI32 => {
+                        let v = self.b.ins().load(types::I32, flags, addr, 0);
+                        self.b.ins().sextend(types::I64, v)
+                    }
+                    _ => {
+                        let v = self.b.ins().load(types::I32, flags, addr, 0);
+                        self.b.ins().uextend(types::I64, v)
+                    }
+                };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(raw_val)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                self.flush_steps();
+                let fref = self.rt_ref(RtHelper::Builtin1, 3, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let at = self.b.ins().ishl_imm(raw, 1);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, at]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                let slow_raw = self.b.ins().sshr_imm(slow_res, 1);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_raw)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                ProvenEmit::RawInt(self.b.block_params(merge_blk)[0])
+            }
+            Builtin::MemStore8 | Builtin::MemStore16 | Builtin::MemStore32 | Builtin::MemStore64 => {
+                if args.len() != 2 || addr_range.is_none() {
+                    return ProvenEmit::NotProven;
+                }
+                let val_range = self.range_of(&args[1]);
+                if val_range.is_none() {
+                    return ProvenEmit::NotProven;
+                }
+                let width: i64 = match b_kind {
+                    Builtin::MemStore8 => 1,
+                    Builtin::MemStore16 => 2,
+                    Builtin::MemStore32 => 4,
+                    _ => 8,
+                };
+                let Some(raw) = self.emit_raw_expr(&args[0]) else {
+                    return ProvenEmit::Diverged;
+                };
+                let Some(raw_val) = self.emit_raw_expr(&args[1]) else {
+                    return ProvenEmit::Diverged;
+                };
+                self.charge_saturated(b_kind, steps);
+                let end = self.b.ins().iadd_imm(raw, width);
+                let raw_nn = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
+                let in_bounds = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, end, self.mem_len);
+                let fast_ok = self.b.ins().band(raw_nn, in_bounds);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let addr = self.b.ins().iadd(self.mem_base, raw);
+                let flags = MemFlags::new();
+                match b_kind {
+                    Builtin::MemStore8 => {
+                        let v = self.b.ins().ireduce(types::I8, raw_val);
+                        self.b.ins().store(flags, v, addr, 0);
+                    }
+                    Builtin::MemStore16 => {
+                        let v = self.b.ins().ireduce(types::I16, raw_val);
+                        self.b.ins().store(flags, v, addr, 0);
+                    }
+                    Builtin::MemStore32 => {
+                        let v = self.b.ins().ireduce(types::I32, raw_val);
+                        self.b.ins().store(flags, v, addr, 0);
+                    }
+                    _ => {
+                        self.b.ins().store(flags, raw_val, addr, 0);
+                    }
+                }
+                let unit_val = self.b.ins().iconst(types::I64, VAL_UNIT as i64);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(unit_val)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                self.flush_steps();
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let at = self.b.ins().ishl_imm(raw, 1);
+                let bt = self.b.ins().ishl_imm(raw_val, 1);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, at, bt]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                ProvenEmit::Tagged(self.b.block_params(merge_blk)[0])
+            }
+            _ => ProvenEmit::NotProven,
+        }
+    }
+
+    /// Shared take-steps + builtin-cost charge used by every proven/raw path,
+    /// matching the tagged `SaturatedBuiltin` accounting exactly.
+    fn charge_saturated(&mut self, b_kind: Builtin, steps: u32) {
+        let (b_cpu, b_mem) = cost::builtin_cost(b_kind);
+        let total_steps = self.take_steps() + (steps as i64);
+        if self.track_budget {
+            self.emit_charge_budget(
+                total_steps * cost::STEP_CPU + b_cpu,
+                total_steps * cost::STEP_MEM + b_mem,
+            );
+        }
+    }
+
+    /// Tail self-recursion from the raw body of a dual loop: re-establish the
+    /// header facts inline (guard + unbox per raw param), diverting to the
+    /// boxed header on any guard failure. `arg_vals` are tagged.
+    fn emit_guarded_header_jump(&mut self, arg_vals: Vec<cranelift_codegen::ir::Value>) {
+        let raw_h = self.loop_raw.expect("raw loop header");
+        let boxed_h = self.loop_boxed.expect("boxed loop header");
+        let specs: Vec<(usize, IntRange)> = arg_vals
+            .iter()
+            .enumerate()
+            .filter_map(|(j, _)| {
+                if !self.loop_param_raw.get(j).copied().unwrap_or(false) {
+                    return None;
+                }
+                self.local_ranges.get(j).copied().flatten().map(|inv| (j, inv))
+            })
+            .collect();
+        let tagged_args: Vec<BlockArg> =
+            arg_vals.iter().map(|&v| BlockArg::Value(v)).collect();
+        // Soundness gate: every raw param must carry its fact at this point;
+        // otherwise the boxed header (which accepts anything) is the only
+        // sound target.
+        for j in 0..arg_vals.len() {
+            let want_raw = self.loop_param_raw.get(j).copied().unwrap_or(false);
+            let has_fact = self
+                .local_ranges
+                .get(j)
+                .copied()
+                .flatten()
+                .is_some();
+            if want_raw && !has_fact {
+                self.b.ins().jump(boxed_h, &tagged_args);
+                return;
+            }
+        }
+        if specs.is_empty() {
+            self.b.ins().jump(raw_h, &tagged_args);
+            return;
+        }
+        let mut raws: Vec<Option<cranelift_codegen::ir::Value>> = vec![None; arg_vals.len()];
+        for (j, inv) in specs {
+            let t = arg_vals[j];
+            let is_odd = self.b.ins().band_imm(t, 1);
+            let is_fix = self.b.ins().icmp_imm(IntCC::Equal, is_odd, 0);
+            let raw = self.b.ins().sshr_imm(t, 1);
+            let in_lo = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, inv.lo);
+            let in_hi =
+                self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, raw, inv.hi);
+            let ok0 = self.b.ins().band(is_fix, in_lo);
+            let ok = self.b.ins().band(ok0, in_hi);
+            let cont = self.b.create_block();
+            self.b.ins().brif(ok, cont, &[], boxed_h, &tagged_args);
+            self.b.switch_to_block(cont);
+            self.b.seal_block(cont);
+            raws[j] = Some(raw);
+        }
+        let mixed: Vec<BlockArg> = arg_vals
+            .iter()
+            .enumerate()
+            .map(|(j, &t)| BlockArg::Value(raws[j].unwrap_or(t)))
+            .collect();
+        self.b.ins().jump(raw_h, &mixed);
     }
 
     fn emit_type_error(&mut self, code: i64) -> Option<cranelift_codegen::ir::Value> {
@@ -2188,13 +3165,7 @@ impl<'a> FnCompiler<'a> {
                 self.add_steps(1);
                 Some(self.b.ins().iconst(types::I64, VAL_UNIT as i64))
             }
-            IrExpr::Const(id) => {
-                self.add_steps(1);
-                let fref = self.rt_ref(RtHelper::Const, 2, true);
-                let idx_v = self.b.ins().iconst(types::I64, *id as i64);
-                let call = self.b.ins().call(fref, &[self.ctx_val, idx_v]);
-                Some(self.b.inst_results(call)[0])
-            }
+            IrExpr::Const(id) => Some(self.emit_const_tagged(*id)),
             IrExpr::Error => {
                 self.add_steps(1);
                 self.flush_steps();
@@ -2253,12 +3224,7 @@ impl<'a> FnCompiler<'a> {
                 rhs,
                 body,
                 steps,
-            } => {
-                let rhs_val = self.emit_expr(rhs, false)?;
-                self.add_steps(*steps as i64);
-                self.b.def_var(self.locals[*local as usize], rhs_val);
-                self.emit_expr(body, in_tail)
-            }
+            } => self.emit_let(*local, rhs, body, *steps, in_tail, false),
             IrExpr::AddSteps { steps, inner } => {
                 self.add_steps(*steps as i64);
                 self.emit_expr(inner, in_tail)
@@ -2281,6 +3247,14 @@ impl<'a> FnCompiler<'a> {
                 args,
                 steps,
             } => {
+                // Proven-fixnum fast path: branchless (or single-guard) raw
+                // evaluation, re-tagged for the ABI.
+                match self.emit_proven_saturated(*builtin, args, *steps) {
+                    ProvenEmit::RawInt(raw) => return Some(self.b.ins().ishl_imm(raw, 1)),
+                    ProvenEmit::Tagged(v) => return Some(v),
+                    ProvenEmit::Diverged => return None,
+                    ProvenEmit::NotProven => {}
+                }
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     arg_vals.push(self.emit_expr(a, false)?);
@@ -2301,6 +3275,63 @@ impl<'a> FnCompiler<'a> {
                 else_branch,
                 steps,
             } => {
+                // Fused integer-comparison branch: no `Bool` value, no tag
+                // diamond, no error block. Proven sound by the operand facts.
+                let fused_pred = match self.raw_condition(cond) {
+                    CondEmit::Pred(pred) => Some(pred),
+                    CondEmit::Diverged => return None,
+                    CondEmit::NotProven => None,
+                };
+                if let Some(pred) = fused_pred {
+                    let (b_cpu, b_mem) = cost::builtin_cost(Builtin::IfThenElse);
+                    let total_steps = self.take_steps() + (*steps as i64);
+                    if self.track_budget {
+                        self.emit_charge_budget(
+                            total_steps * cost::STEP_CPU + b_cpu,
+                            total_steps * cost::STEP_MEM + b_mem,
+                        );
+                    }
+                    let then_blk = self.b.create_block();
+                    let else_blk = self.b.create_block();
+                    let merge_blk = if !in_tail {
+                        let blk = self.b.create_block();
+                        self.b.append_block_param(blk, types::I64);
+                        Some(blk)
+                    } else {
+                        None
+                    };
+                    self.b.ins().brif(pred, then_blk, &[], else_blk, &[]);
+                    self.b.switch_to_block(then_blk);
+                    self.b.seal_block(then_blk);
+                    let mut merged = false;
+                    if let Some(v) = self.emit_expr(then_branch, in_tail) {
+                        self.flush_steps();
+                        if let Some(mb) = merge_blk {
+                            self.b.ins().jump(mb, &[BlockArg::Value(v)]);
+                            merged = true;
+                        } else {
+                            self.b.ins().return_(&[v]);
+                        }
+                    }
+                    self.b.switch_to_block(else_blk);
+                    self.b.seal_block(else_blk);
+                    if let Some(v) = self.emit_expr(else_branch, in_tail) {
+                        self.flush_steps();
+                        if let Some(mb) = merge_blk {
+                            self.b.ins().jump(mb, &[BlockArg::Value(v)]);
+                            merged = true;
+                        } else {
+                            self.b.ins().return_(&[v]);
+                        }
+                    }
+                    if let (Some(mb), true) = (merge_blk, merged) {
+                        self.b.switch_to_block(mb);
+                        self.b.seal_block(mb);
+                        return Some(self.b.block_params(mb)[0]);
+                    } else {
+                        return None;
+                    }
+                }
                 let c_val = self.emit_expr(cond, false)?;
                 let (b_cpu, b_mem) = cost::builtin_cost(Builtin::IfThenElse);
                 let total_steps = self.take_steps() + (*steps as i64);
@@ -2616,13 +3647,39 @@ impl<'a> FnCompiler<'a> {
                 )
             }
             IrExpr::LoopContinue { args, steps } => {
+                // Dual-loop direct header jumps: raw params travel unboxed,
+                // tagged params travel tagged, matching the header convention
+                // (backedge preservation is the loop invariant itself).
+                if self.loop_raw.is_some() {
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for (j, a) in args.iter().enumerate() {
+                        let raw_param =
+                            self.in_raw_loop && self.loop_param_raw.get(j).copied().unwrap_or(false);
+                        if raw_param {
+                            arg_vals.push(self.emit_raw_expr(a)?);
+                        } else {
+                            arg_vals.push(self.emit_expr(a, false)?);
+                        }
+                    }
+                    self.add_steps(*steps as i64);
+                    self.flush_steps();
+                    let target = if self.in_raw_loop {
+                        self.loop_raw.expect("raw loop header")
+                    } else {
+                        self.loop_boxed.expect("boxed loop header")
+                    };
+                    let bargs: Vec<BlockArg> =
+                        arg_vals.into_iter().map(BlockArg::Value).collect();
+                    self.b.ins().jump(target, &bargs);
+                    return None;
+                }
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     arg_vals.push(self.emit_expr(a, false)?);
                 }
                 self.add_steps(*steps as i64);
                 self.flush_steps();
-                let lh = self.loop_header.expect("LoopContinue outside Loop");
+                let lh = self.loop_single.expect("LoopContinue outside Loop");
                 let bargs: Vec<BlockArg> = arg_vals.into_iter().map(BlockArg::Value).collect();
                 self.b.ins().jump(lh, &bargs);
                 None
@@ -2634,6 +3691,31 @@ impl<'a> FnCompiler<'a> {
                 args,
                 steps,
             } => {
+                // Tail self-recursion inside a dual loop jumps to the headers
+                // directly (raw body guards+unboxes; boxed body jumps tagged),
+                // skipping the indirect call entirely.
+                if *self_call
+                    && *func_id == self.current_func_id
+                    && self.loop_raw.is_some()
+                    && in_tail
+                {
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        arg_vals.push(self.emit_expr(a, false)?);
+                    }
+                    self.add_steps(*steps as i64);
+                    self.flush_steps();
+                    if self.in_raw_loop {
+                        self.emit_guarded_header_jump(arg_vals);
+                    } else {
+                        let target =
+                            self.loop_boxed.expect("boxed loop header");
+                        let bargs: Vec<BlockArg> =
+                            arg_vals.into_iter().map(BlockArg::Value).collect();
+                        self.b.ins().jump(target, &bargs);
+                    }
+                    return None;
+                }
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     arg_vals.push(self.emit_expr(a, false)?);
@@ -2856,6 +3938,7 @@ impl<'a> FnCompiler<'a> {
 
         let fast_blk = self.b.create_block();
         let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
         let merge_blk = if !in_tail {
             let blk = self.b.create_block();
             self.b.append_block_param(blk, types::I64);
@@ -2917,6 +4000,7 @@ impl<'a> FnCompiler<'a> {
 
         let fast_blk = self.b.create_block();
         let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
         let merge_blk = if !in_tail {
             let blk = self.b.create_block();
             self.b.append_block_param(blk, types::I64);
@@ -2983,6 +4067,7 @@ impl<'a> FnCompiler<'a> {
 
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
 
@@ -3020,11 +4105,23 @@ impl<'a> FnCompiler<'a> {
                 let ab_or = self.b.ins().bor(a, b);
                 let both_fix = self.b.ins().band_imm(ab_or, 1);
                 let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
-                let b_pos = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, b, 0);
-                let fast_ok = self.b.ins().band(is_fix, b_pos);
+                // Trunc division/remainder are exact for every nonzero
+                // fixnum divisor (matching the boxed path value-for-value).
+                // Only division by zero and the MIN_FIXNUM/-1 pair (whose
+                // quotient 2^62 is not a fixnum) stay on the slow path; the
+                // old `b > 0` restriction sent all negative divisors there.
+                let b_nz = self.b.ins().icmp_imm(IntCC::NotEqual, b, 0);
+                // Tagged MIN_FIXNUM is i64::MIN; tagged -1 is -2.
+                let a_min = self.b.ins().icmp_imm(IntCC::Equal, a, i64::MIN);
+                let b_neg1 = self.b.ins().icmp_imm(IntCC::Equal, b, -2);
+                let min_edge = self.b.ins().band(a_min, b_neg1);
+                let not_edge = self.b.ins().bnot(min_edge);
+                let ok0 = self.b.ins().band(is_fix, b_nz);
+                let fast_ok = self.b.ins().band(ok0, not_edge);
 
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
 
@@ -3064,6 +4161,7 @@ impl<'a> FnCompiler<'a> {
 
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
 
@@ -3109,6 +4207,7 @@ impl<'a> FnCompiler<'a> {
 
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
 
@@ -3153,6 +4252,7 @@ impl<'a> FnCompiler<'a> {
 
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
 
@@ -3196,6 +4296,7 @@ impl<'a> FnCompiler<'a> {
 
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
 
@@ -3238,6 +4339,7 @@ impl<'a> FnCompiler<'a> {
                 let fast_ok = self.b.ins().band(ok1, idx_nn);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
@@ -3284,6 +4386,7 @@ impl<'a> FnCompiler<'a> {
                 let fast_ok = self.b.ins().band(ok1, idx_nn);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
@@ -3336,6 +4439,7 @@ impl<'a> FnCompiler<'a> {
                 let fast_blk = self.b.create_block();
                 let ok_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
@@ -3383,6 +4487,7 @@ impl<'a> FnCompiler<'a> {
                 let fast_ok = self.b.ins().band(ok3, b_lt);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
@@ -3430,6 +4535,7 @@ impl<'a> FnCompiler<'a> {
                 let fast_blk = self.b.create_block();
                 let ok_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
@@ -3473,6 +4579,7 @@ impl<'a> FnCompiler<'a> {
                 let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
@@ -3514,6 +4621,7 @@ impl<'a> FnCompiler<'a> {
                 let hdr_blk = self.b.create_block();
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
 
@@ -3578,6 +4686,7 @@ impl<'a> FnCompiler<'a> {
                 let is_fix = { let m = self.b.ins().band_imm(ab_or, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
@@ -3641,6 +4750,7 @@ impl<'a> FnCompiler<'a> {
                 };
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
@@ -3673,6 +4783,7 @@ impl<'a> FnCompiler<'a> {
                 let is_fix = { let m = self.b.ins().band_imm(ab_or, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
@@ -3708,6 +4819,7 @@ impl<'a> FnCompiler<'a> {
                 let sat_blk = self.b.create_block();
                 let norm_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
@@ -3778,6 +4890,7 @@ impl<'a> FnCompiler<'a> {
                 let fast_blk = self.b.create_block();
                 let ok_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
@@ -3875,6 +4988,7 @@ impl<'a> FnCompiler<'a> {
                 let fast_ok = self.b.ins().band(is_fix, ok1);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);

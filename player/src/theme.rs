@@ -73,6 +73,12 @@ pub(crate) const CARD_RADIUS: u8 = 8;
 pub const INSPECTOR_W: f32 = 288.0;
 /// Matte margin between the viewport edge and the game frame.
 pub const VIEWPORT_INSET_PT: f32 = 8.0;
+/// Inspector toggle shortcut as shown in its tooltip. A bare I
+/// also works while no guest is running.
+#[cfg(target_os = "macos")]
+pub(crate) const INSPECTOR_SHORTCUT: &str = "Cmd+I";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const INSPECTOR_SHORTCUT: &str = "Ctrl+I";
 
 // ---------------------------------------------------------------
 // Theme
@@ -234,14 +240,29 @@ pub(crate) fn control(ui: &mut Ui, label: &str, kind: Kind, enabled: bool, min_w
     resp
 }
 
-/// Segmented control; returns the newly picked value.
-pub(crate) fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, current: T, options: &[(T, &str)]) -> Option<T> {
+/// Segmented control; returns the newly picked value. With
+/// `fill_w`, segments use 8px label padding and share the
+/// remaining width equally so the control spans `fill_w`.
+pub(crate) fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    current: T,
+    options: &[(T, &str)],
+    fill_w: Option<f32>,
+) -> Option<T> {
     let font = FontId::proportional(BODY_PT);
     let galleys: Vec<_> = options
         .iter()
         .map(|(_, label)| text_galley(ui, label, font.clone()))
         .collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| (g.size().x + 2.0 * SP_12).ceil()).collect();
+    let pad = if fill_w.is_some() { SP_8 } else { SP_12 };
+    let mut widths: Vec<f32> = galleys.iter().map(|g| (g.size().x + 2.0 * pad).ceil()).collect();
+    if let Some(fill_w) = fill_w {
+        let extra = (fill_w - widths.iter().sum::<f32>()).max(0.0) / widths.len().max(1) as f32;
+        for w in &mut widths {
+            *w = (*w + extra).floor();
+        }
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum(), CONTROL_H), Sense::hover());
     let painter = ui.painter().clone();
     painter.rect(rect, RADIUS, ELEVATED, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);

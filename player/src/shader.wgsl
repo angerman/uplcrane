@@ -5,12 +5,16 @@
 // matte letterbox with a thin frame line just outside it.
 // Texels are fetched with `textureLoad` at exact integer
 // coordinates, so Pixel mode is nearest-neighbour with zero
-// filtering at any HiDPI scale. CRT mode adds gentle barrel
-// curvature, scanlines locked to the source row grid, a faint
-// aperture grille, and a corner vignette, then divides out the
-// mean scanline/grille loss so both modes read equally bright.
+// filtering at any HiDPI scale. Scanlines mode keeps the flat,
+// nearest-neighbour image and darkens the lower half of every
+// source row (box-filtered per output pixel, faded out below
+// 2x). CRT mode adds gentle barrel curvature, scanlines locked
+// to the source row grid, a faint aperture grille, and a
+// corner vignette. Both effect modes divide out their mean
+// loss so all three read equally bright.
 
 struct Uniforms {
+    // 0 = Pixel, 1 = Scanlines, 2 = CRT.
     mode: u32,
     // Frame line width in physical pixels (0 disables it).
     frame_px: f32,
@@ -33,6 +37,10 @@ const CRT_SCAN: f32 = 0.18;
 const CRT_GRILLE: f32 = 0.05;
 // Corner darkening.
 const CRT_VIGNETTE: f32 = 0.10;
+// Scanlines mode: dark gap as a fraction of each source row,
+// and how much light the gap removes.
+const SCAN_GAP: f32 = 0.5;
+const SCAN_DEPTH: f32 = 0.30;
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -46,6 +54,31 @@ fn fetch(texel: vec2<f32>) -> vec3<f32> {
     let last = vec2<i32>(u.fb_size) - vec2<i32>(1, 1);
     let t = clamp(vec2<i32>(texel), vec2<i32>(0, 0), last);
     return textureLoad(fb_tex, t, 0).rgb;
+}
+
+// Integral of the periodic gap mask (1 on [1 - SCAN_GAP, 1) of
+// every source row, 0 elsewhere) from 0 to `y` source rows.
+fn gap_integral(y: f32) -> f32 {
+    return floor(y) * SCAN_GAP + max(fract(y) - (1.0 - SCAN_GAP), 0.0);
+}
+
+fn scanlines(local: vec2<f32>, fb: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    let color = fetch(floor(local / size * fb));
+    // Exact gap coverage of this output pixel's vertical
+    // footprint (box filter in source-row space), so the
+    // lines stay locked to fb rows without aliasing at
+    // fractional scales.
+    let row_px = size.y / fb.y;
+    let y0 = (local.y - 0.5) / row_px;
+    let y1 = (local.y + 0.5) / row_px;
+    let cover = (gap_integral(y1) - gap_integral(y0)) * row_px;
+    // Below 2x a gap cannot be resolved cleanly: fade the
+    // lines out (gone at 1x) instead of letting them beat.
+    let depth = SCAN_DEPTH * smoothstep(1.0, 2.0, row_px);
+    // Mean coverage over a row is SCAN_GAP: divide out the
+    // mean loss so the image matches Pixel brightness.
+    let gain = 1.0 / (1.0 - SCAN_GAP * depth);
+    return min(color * ((1.0 - depth * cover) * gain), vec3<f32>(1.0, 1.0, 1.0));
 }
 
 fn crt(uv_in: vec2<f32>, frag: vec2<f32>, fb: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
@@ -104,6 +137,9 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = local / size;
     if u.mode == 0u {
         return vec4<f32>(fetch(floor(uv * fb)), 1.0);
+    }
+    if u.mode == 1u {
+        return vec4<f32>(scanlines(local, fb, size), 1.0);
     }
     return vec4<f32>(crt(uv, frag.xy, fb, size), 1.0);
 }
