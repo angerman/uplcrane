@@ -8,6 +8,7 @@ pub mod flat_ast;
 #[cfg(feature = "cranelift")]
 pub(crate) mod exec_mem;
 pub mod ir;
+pub(crate) mod ir_inline;
 pub(crate) mod iranges;
 #[cfg(feature = "cranelift")]
 pub mod jit;

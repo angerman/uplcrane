@@ -2576,6 +2576,93 @@ pub unsafe extern "C" fn rt_builtin_3(
     ctx.eval_builtin_slice(bi, &[a, b, c])
 }
 
+/// Fast `MemSet` for the Tier-2 JIT: the caller has already proven all three
+/// operands are fixnums (with a cold fallback to the generic path), so only
+/// range/bounds checks remain here. Anything outside the fast path
+/// (negative, huge, or out-of-bounds) falls back to the exact boxed
+/// implementation, so values, traps, and errors are bit-for-bit identical.
+pub unsafe extern "C" fn rt_mem_set_fast(
+    ctx: *mut RuntimeCtx,
+    dst: Val,
+    byte: Val,
+    len: Val,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    if ((dst | byte | len) & 1) == 0 {
+        let d = decode_fixnum_unchecked(dst);
+        let b = decode_fixnum_unchecked(byte);
+        let l = decode_fixnum_unchecked(len);
+        // `mem_addr` rejects anything outside `0..=u32::MAX`; mirror it
+        // exactly so oversized zero-length ranges fall back and error.
+        if u32::try_from(d).is_ok() && u32::try_from(l).is_ok() {
+            let (du, lu) = (d as usize, l as usize);
+            if let Some(end) = du.checked_add(lu) {
+                if end <= ctx.linear_mem_len {
+                    unsafe {
+                        ptr::write_bytes(ctx.linear_mem_base.add(du), b as u8, lu);
+                    }
+                    return VAL_UNIT;
+                }
+            }
+        }
+    }
+    ctx.eval_builtin_slice(Builtin::MemSet, &[dst, byte, len])
+}
+
+fn mem_copy_fast_impl(
+    ctx: &mut RuntimeCtx,
+    b: Builtin,
+    dst: Val,
+    src: Val,
+    len: Val,
+) -> Val {
+    if ((dst | src | len) & 1) == 0 {
+        let d = decode_fixnum_unchecked(dst);
+        let s = decode_fixnum_unchecked(src);
+        let l = decode_fixnum_unchecked(len);
+        // Same `mem_addr` bound as [`rt_mem_set_fast`]: all three
+        // operands must fit `0..=u32::MAX` or the generic path errors.
+        if u32::try_from(d).is_ok() && u32::try_from(s).is_ok() && u32::try_from(l).is_ok() {
+            let (du, su, lu) = (d as usize, s as usize, l as usize);
+            match (du.checked_add(lu), su.checked_add(lu)) {
+                (Some(de), Some(se))
+                    if de <= ctx.linear_mem_len && se <= ctx.linear_mem_len =>
+                {
+                    ctx.linear_mem.copy_within(su..se, du);
+                    return VAL_UNIT;
+                }
+                _ => {}
+            }
+        }
+    }
+    ctx.eval_builtin_slice(b, &[dst, src, len])
+}
+
+/// Fast `MemCopy` for the Tier-2 JIT (same exactness contract as
+/// [`rt_mem_set_fast`]; `copy_within` keeps the runtime's overlap
+/// semantics for both copy and move).
+pub unsafe extern "C" fn rt_mem_copy_fast(
+    ctx: *mut RuntimeCtx,
+    dst: Val,
+    src: Val,
+    len: Val,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    mem_copy_fast_impl(ctx, Builtin::MemCopy, dst, src, len)
+}
+
+/// Fast `MemMove` for the Tier-2 JIT (same exactness contract as
+/// [`rt_mem_copy_fast`]).
+pub unsafe extern "C" fn rt_mem_move_fast(
+    ctx: *mut RuntimeCtx,
+    dst: Val,
+    src: Val,
+    len: Val,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    mem_copy_fast_impl(ctx, Builtin::MemMove, dst, src, len)
+}
+
 pub unsafe extern "C" fn rt_builtin_4(
     ctx: *mut RuntimeCtx,
     id: u64,

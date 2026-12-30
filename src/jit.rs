@@ -24,9 +24,14 @@ use crate::baseline_jit::{
 };
 use crate::flat_ast::FlatAst;
 use crate::ir::{
-    ConstId, FuncId, FuncKind, IrExpr, IrFunc, IrModule, ReadbackInfo, VarRef, lower_program,
+    ConstId, DirectCaseTarget, FuncId, FuncKind, IrExpr, IrFunc, IrModule, LocalId, ReadbackInfo,
+    VarRef, lower_program,
 };
-use crate::iranges::{self, IntRange};
+use crate::ir_inline::{
+    InlineFrame, MAX_INLINE_DEPTH, MAX_INLINE_GROWTH, ScanOutcome,
+    direct_target, inline_eligible, resolve_capture,
+};
+use crate::iranges::{self, IntRange, ModuleSummaries};
 use crate::runtime::{
     CLOSURE_HEADER_SIZE, CONSTR_HEADER_SIZE, CTX_OFF_BUMP_END, CTX_OFF_BUMP_PTR,
     CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_LINEAR_MEM_BASE, CTX_OFF_LINEAR_MEM_LEN,
@@ -36,6 +41,7 @@ use crate::runtime::{
     SLICE_OFF_LEN, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK, VAL_ERR, VAL_FALSE, VAL_TRUE,
     VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1, rt_builtin_2, rt_builtin_3,
     rt_builtin_4, rt_builtin_6, rt_case_coerce, rt_const, rt_error, rt_force_slow, rt_make_builtin,
+    rt_mem_copy_fast, rt_mem_move_fast, rt_mem_set_fast,
     rt_out_of_budget, rt_type_error,
 };
 
@@ -58,6 +64,17 @@ enum CondEmit {
     NotProven,
     Diverged,
     Pred(cranelift_codegen::ir::Value),
+    /// `EqualsInteger(IfThenElse(c, t, e), k)` fused to `c`'s predicate
+    /// (possibly inverted). The skipped inner-branch core costs one step
+    /// plus the taken branch's wrapper steps on exactly one side; the
+    /// caller charges `then_steps` at the top of the taken (`pred`-true)
+    /// branch and `else_steps` at the top of the other branch, so
+    /// taken-path spending matches the boxed path bit-for-bit.
+    FusedIf01 {
+        pred: cranelift_codegen::ir::Value,
+        then_steps: i64,
+        else_steps: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +141,9 @@ pub(crate) enum RtHelper {
     OutOfBudget = 12,
     CaseCoerce = 13,
     LazyCompile = 14,
+    MemSetFast = 15,
+    MemCopyFast = 16,
+    MemMoveFast = 17,
 }
 
 impl RtHelper {
@@ -144,6 +164,9 @@ impl RtHelper {
             12 => rt_out_of_budget as *const () as usize,
             13 => rt_case_coerce as *const () as usize,
             14 => rt_lazy_compile as *const () as usize,
+            15 => rt_mem_set_fast as *const () as usize,
+            16 => rt_mem_copy_fast as *const () as usize,
+            17 => rt_mem_move_fast as *const () as usize,
             _ => return Err(JitCompileError::new(format!("unknown rt helper {index}"))),
         })
     }
@@ -901,6 +924,7 @@ struct LazyCompiler {
     compiled_count: usize,
     code_bytes: usize,
     lazy_compile_ns: u64,
+    summaries: std::sync::Arc<ModuleSummaries>,
 }
 
 struct LazyInner {
@@ -1059,11 +1083,13 @@ unsafe extern "C" fn rt_lazy_compile(inner_ptr: usize, func_id: u64) -> usize {
     let track_budget = comp.config.track_budget;
     let lazy_ctx = Some((comp.code_table_ptr, comp.inner_ptr));
     let func_ir = &ir_arc.functions[idx];
+    let summaries = comp.summaries.clone();
     let LazyCompiler {
         ref mut clif_ctx,
         ref mut fb_ctx,
         ref mut ctrl_plane,
         ref mut pool,
+        ref compiled_addrs,
         ..
     } = *comp;
     let obj = compile_ir_func(
@@ -1076,10 +1102,13 @@ unsafe extern "C" fn rt_lazy_compile(inner_ptr: usize, func_id: u64) -> usize {
         lazy_ctx,
         None,
         &ir_arc.constants,
+        Some(&compiled_addrs[..]),
+        Some(&*ir_arc),
+        Some(&summaries),
     )
     .expect("lazy function compilation failed");
-    let code_len = obj.code.len();
     let addr = pool.emit(&obj).expect("lazy pool emit failed");
+    let code_len = obj.code.len();
     let dt = t0.elapsed().as_nanos() as u64;
     comp.compiled_addrs[idx] = addr;
     comp.compiled_count += 1;
@@ -1307,6 +1336,9 @@ fn compile_with_isa(
     } else {
         None
     };
+    // Interprocedural `Env`/return facts, computed once per module so every
+    // function's proven fixnum fast paths can see through captures.
+    let summaries = iranges::module_summaries(ir);
 
     for func_ir in &ir.functions {
         let obj = compile_ir_func(
@@ -1319,6 +1351,9 @@ fn compile_with_isa(
             None,
             clif_dump.as_mut(),
             &ir.constants,
+            None,
+            Some(ir),
+            Some(&summaries),
         )?;
         objs.push(obj);
     }
@@ -1381,6 +1416,7 @@ fn compile_lazy_with_isa(
     lazy_tramps: Arc<LazySharedTramps>,
 ) -> Result<LazyCompiledProgram, JitCompileError> {
     let t_cg = Instant::now();
+    let summaries = std::sync::Arc::new(iranges::module_summaries(&ir));
     let total_funcs = ir.functions.len();
     let entry_id = ir.entry;
     let constants = ir.constants.clone();
@@ -1420,6 +1456,7 @@ fn compile_lazy_with_isa(
             compiled_count: 0,
             code_bytes: 0,
             lazy_compile_ns: 0,
+            summaries: summaries.clone(),
         }),
     });
     let inner_ptr = (&*inner as *const LazyInner) as usize;
@@ -1427,6 +1464,7 @@ fn compile_lazy_with_isa(
     let (init_codegen, init_link, entry_addr) = {
         let mut comp = inner.compiler.lock().expect("lazy compiler lock");
         comp.inner_ptr = inner_ptr;
+        let entry_summaries = comp.summaries.clone();
         let LazyCompiler {
             ref ir,
             ref mut clif_ctx,
@@ -1449,6 +1487,9 @@ fn compile_lazy_with_isa(
             Some((code_table_ptr, inner_ptr)),
             None,
             &ir.constants,
+            Some(&compiled_addrs[..]),
+            Some(&**ir),
+            Some(&entry_summaries),
         )?;
         let cg = t_cg.elapsed();
 
@@ -1744,6 +1785,9 @@ fn compile_ir_func(
     lazy_ctx: Option<(usize, usize)>,
     clif_dump: Option<&mut String>,
     constants: &[Constant],
+    compiled_addrs: Option<&[usize]>,
+    inline_module: Option<&IrModule>,
+    summaries: Option<&ModuleSummaries>,
 ) -> Result<CompiledObj, JitCompileError> {
     ctx.clear();
     match ir_func.kind {
@@ -1774,18 +1818,38 @@ fn compile_ir_func(
     for _ in 0..ir_func.num_locals {
         locals.push(builder.declare_var(types::I64));
     }
-    // Linear-memory base/len are immutable from the guest's point of view: no
-    // guest builtin resizes memory (only the host `resize_linear_mem` API
-    // does, between executions). Hoisting them to SSA values at entry lets
-    // Cranelift keep them in registers across hot loops instead of reloading
-    // them on every `MemLoad*`/`MemStore*`.
-    let trusted = MemFlags::trusted();
+    // Linear-memory base/len and saturating exclusive-upper-bounds are pure
+    // `notrap + readonly` values defined in `entry_block` so they dominate
+    // every block — including inlined `MakeDelay` join bodies and `Case.direct`
+    // targets. Cranelift's DCE eliminates any unused ones completely.
+    let readonly = MemFlags::trusted().with_readonly();
     let mem_base = builder
         .ins()
-        .load(types::I64, trusted, ctx_val, CTX_OFF_LINEAR_MEM_BASE);
+        .load(types::I64, readonly, ctx_val, CTX_OFF_LINEAR_MEM_BASE);
     let mem_len = builder
         .ins()
-        .load(types::I64, trusted, ctx_val, CTX_OFF_LINEAR_MEM_LEN);
+        .load(types::I64, readonly, ctx_val, CTX_OFF_LINEAR_MEM_LEN);
+    let mem_limit = |b: &mut FunctionBuilder<'_>, w_minus_1: i64| {
+        let under = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, mem_len, w_minus_1);
+        let sub = b.ins().iadd_imm(mem_len, -(w_minus_1));
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().select(under, zero, sub)
+    };
+    let mem_limit2 = mem_limit(&mut builder, 1);
+    let mem_limit4 = mem_limit(&mut builder, 3);
+    let mem_limit8 = mem_limit(&mut builder, 7);
+    let code_table_base = lazy_ctx.map(|(ptr, _)| builder.ins().iconst(types::I64, ptr as i64));
+    let mut env_cache = Vec::with_capacity(ir_func.env_len as usize);
+    for slot in 0..ir_func.env_len {
+        env_cache.push(builder.ins().load(
+            types::I64,
+            readonly,
+            env_val,
+            (slot * 8) as i32,
+        ));
+    }
 
     enum LoopSetup {
         None,
@@ -1797,11 +1861,77 @@ fn compile_ir_func(
             invariants: Vec<Option<IntRange>>,
         },
     }
+    // Z-combinator self-loop header, filled by the `Closure` arm below when
+    // this closure is the body of a 1-node self-passing wrapper.
+    let mut zloop_hdr: Option<(cranelift_codegen::ir::Block, cranelift_codegen::ir::Value)> =
+        None;
     let loop_setup = match ir_func.kind {
         FuncKind::Closure => {
-            let arg = builder.block_params(entry_block)[2];
-            if let Some(param_id) = ir_func.param {
-                builder.def_var(locals[param_id as usize], arg);
+            // When this closure is the body of `lam self ->
+            // MakeClosure(self, [self])`, route the body through a loop
+            // header: one entry guard checks bottom `Env(0)` is that
+            // wrapper, and tail `Apply(Apply(Env(0), Env(0)), next)` sites
+            // jump back instead of allocating + indirect-calling. On guard
+            // mismatch the body runs unchanged (the slow path applies).
+            let wrapper = match ir_func.param {
+                Some(_) if ir_func.env_len >= 1 => summaries
+                    .and_then(|s| {
+                        s.zloop_wrapper_for.get(ir_func.id as usize).copied().flatten()
+                    })
+                    .or_else(|| {
+                        inline_module.and_then(|m| iranges::zloop_wrapper_for_body(m, ir_func.id))
+                    }),
+                _ => None,
+            };
+            match (ir_func.param, wrapper) {
+                (Some(param_id), Some(wrapper_id)) => {
+                    let hdr = builder.create_block();
+                    builder.append_block_param(hdr, types::I64);
+                    let env0 = env_cache[0];
+                    let tag = builder.ins().band_imm(env0, TAG_MASK as i64);
+                    let is_closure =
+                        builder.ins().icmp_imm(IntCC::Equal, tag, TAG_CLOSURE as i64);
+                    // Branch on the tag FIRST: `Env(0)` may hold a tagged
+                    // fixnum (or any non-closure), which must never be
+                    // dereferenced as a heap pointer. Only the proven-closure
+                    // arm loads `ClosureObj` metadata and compares it against
+                    // the wrapper's header word (`func_id << 32 | env_len`,
+                    // with `env_len == 0` for the 1-node self-passing
+                    // wrapper). The merge block holds the 1-bit verdict.
+                    let matched_blk = builder.create_block();
+                    let mismatched_blk = builder.create_block();
+                    let guard_merge = builder.create_block();
+                    builder.append_block_param(guard_merge, types::I8);
+                    builder
+                        .ins()
+                        .brif(is_closure, matched_blk, &[], mismatched_blk, &[]);
+                    builder.switch_to_block(matched_blk);
+                    builder.seal_block(matched_blk);
+                    let obj = builder.ins().iadd_imm(env0, -(TAG_CLOSURE as i64));
+                    let meta = builder.ins().load(types::I64, MemFlags::trusted(), obj, 8);
+                    let want =
+                        builder.ins().iconst(types::I64, ((wrapper_id as i64) << 32) | 0);
+                    let meta_ok = builder.ins().icmp(IntCC::Equal, meta, want);
+                    builder.ins().jump(guard_merge, &[BlockArg::Value(meta_ok)]);
+                    builder.switch_to_block(mismatched_blk);
+                    builder.seal_block(mismatched_blk);
+                    let zero = builder.ins().iconst(types::I8, 0);
+                    builder.ins().jump(guard_merge, &[BlockArg::Value(zero)]);
+                    builder.switch_to_block(guard_merge);
+                    builder.seal_block(guard_merge);
+                    let is_zloop = builder.block_params(guard_merge)[0];
+                    let arg = builder.block_params(entry_block)[2];
+                    builder.ins().jump(hdr, &[BlockArg::Value(arg)]);
+                    builder.switch_to_block(hdr);
+                    let p = builder.block_params(hdr)[0];
+                    builder.def_var(locals[param_id as usize], p);
+                    zloop_hdr = Some((hdr, is_zloop));
+                }
+                (Some(param_id), None) => {
+                    let arg = builder.block_params(entry_block)[2];
+                    builder.def_var(locals[param_id as usize], arg);
+                }
+                _ => {}
             }
             LoopSetup::None
         }
@@ -1921,6 +2051,16 @@ fn compile_ir_func(
             }
         };
 
+    // Interprocedural `Env` facts: the joined capture range of every
+    // creation site, or unknown when any site is unknown (fail closed).
+    let env_ranges = summaries
+        .and_then(|s| s.fn_env_ranges.get(ir_func.id as usize).cloned())
+        .unwrap_or_else(|| vec![None; ir_func.env_len as usize]);
+    let local_delay_func = vec![None; init_ranges.len()];
+    let local_add_origin = vec![None; init_ranges.len()];
+    let n_locals = init_ranges.len();
+    let n_env = env_ranges.len();
+    let is_loop_fn = zloop_hdr.is_some() || loop_single.is_some() || loop_raw.is_some();
     let mut fc = FnCompiler {
         b: builder,
         isa,
@@ -1933,8 +2073,29 @@ fn compile_ir_func(
         lazy_ctx,
         constants,
         local_ranges: init_ranges,
+        local_delay_func,
+        local_add_origin,
+        env_ranges,
+        flow_raw: vec![None; n_locals],
+        flow_rng: vec![None; n_locals],
+        flow_env_raw: vec![None; n_env],
+        flow_env_rng: vec![None; n_env],
+        env_cache,
         mem_base,
         mem_len,
+        mem_limit2,
+        mem_limit4,
+        mem_limit8,
+        compiled_addrs,
+        inline_module,
+        summaries,
+        inline_stack: Vec::new(),
+        inlined_nodes: 0,
+        zloop: zloop_hdr.map(|(header, is_zloop)| ZLoop { header, is_zloop }),
+        is_loop_fn,
+        join_delays: Vec::new(),
+        active_joins: Vec::new(),
+        code_table_base,
         loop_single,
         loop_raw,
         loop_boxed,
@@ -1971,7 +2132,13 @@ fn compile_ir_func(
                 let var = fc.locals[j];
                 fc.b.def_var(var, p);
             }
-            fc.local_ranges = vec![None; ir_func.num_locals as usize];
+            // Size by live locals, not `num_locals`: the raw pass may have
+            // grown both vectors with inlined-`CaseTarget` temporaries.
+            fc.local_ranges = vec![None; fc.locals.len()];
+            fc.local_add_origin = vec![None; fc.locals.len()];
+            // The boxed re-emission is a disjoint region: raw-pass flow
+            // facts (SSA values from raw-pass blocks) must not leak in.
+            fc.clear_flow();
             fc.in_raw_loop = false;
             if let Some(res) = fc.emit_expr(&ir_func.body, true) {
                 fc.flush_steps();
@@ -1986,6 +2153,11 @@ fn compile_ir_func(
             }
             if let Some(lh) = fc.loop_single {
                 fc.b.seal_block(lh);
+            }
+            // The Z-loop header gains its backedge during body emission, so
+            // it is sealed here like a loop header.
+            if let Some(zl) = fc.zloop {
+                fc.b.seal_block(zl.header);
             }
         }
     }
@@ -2018,6 +2190,41 @@ fn compile_ir_func(
     })
 }
 
+/// Z-combinator self-loop state for one compiled closure: `header` is the
+/// single body entry (one block param: the closure argument) and `is_zloop`
+/// is the 1-bit value computed once in the entry block (bottom `Env(0)` is
+/// the 1-node self-passing wrapper closure). A tail
+/// `Apply(Apply(Env(0), Env(0)), next)` jumps back to `header` instead of
+/// allocating a `ClosureObj` and indirect-calling through the wrapper.
+#[derive(Clone, Copy)]
+struct ZLoop {
+    header: cranelift_codegen::ir::Block,
+    is_zloop: cranelift_codegen::ir::Value,
+}
+
+/// Snapshot of the flow-sensitive fixnum facts (see `FnCompiler::flow_raw`),
+/// for save/restore across mutually exclusive branches.
+#[derive(Clone, Default)]
+struct FlowSnap {
+    local_raw: Vec<Option<cranelift_codegen::ir::Value>>,
+    local_rng: Vec<Option<IntRange>>,
+    env_raw: Vec<Option<cranelift_codegen::ir::Value>>,
+    env_rng: Vec<Option<IntRange>>,
+}
+
+/// One non-escaping `MakeDelay` join point: `Force` of `bottom_local`
+/// jumps to `join_blk` (created lazily on first force) instead of
+/// allocating and indirect-calling a heap `DelayObj`. `env_map` names the
+/// already-resolved caller slots for the target's `Env`, with matching
+/// caller-proven `env_ranges`.
+struct JoinDelay {
+    bottom_local: LocalId,
+    env_map: Vec<VarRef>,
+    env_ranges: Vec<Option<IntRange>>,
+    join_blk: Option<cranelift_codegen::ir::Block>,
+    used: bool,
+}
+
 struct FnCompiler<'a> {
     b: FunctionBuilder<'a>,
     isa: &'a dyn TargetIsa,
@@ -2033,9 +2240,43 @@ struct FnCompiler<'a> {
     /// currently holds an UNBOXED fixnum payload (tagged ABI uses must
     /// re-tag with `ishl 1`); `None` means it holds a tagged `Val`.
     local_ranges: Vec<Option<IntRange>>,
+    /// Delay function per local, for interprocedural return facts: set when
+    /// a `Let` binds a `MakeDelay`, so `Force` of that local proves the
+    /// target's return range (parallel to `local_ranges`).
+    local_delay_func: Vec<Option<FuncId>>,
+    /// Add-origin per local, for one-hop flow propagation: set when a
+    /// `Let` binds `local = Var(v) + k` (constant `|k| <= 2^32`), recording
+    /// the bottom-scope `v` and `k`. A dominating successful memory access
+    /// on `local + k'` then also proves `v` (see `learn_insert`).
+    local_add_origin: Vec<Option<(VarRef, i64)>>,
+    /// Proven facts per bottom-scope `Env` slot, seeded from the module
+    /// summaries (joined capture ranges across creation sites).
+    env_ranges: Vec<Option<IntRange>>,
+    /// Flow-sensitive dominating fixnum facts: after a tagged `MemLoad*` /
+    /// `MemStore*` succeeds on address `Var(v)` or `AddInteger(Var(v), k)`,
+    /// `v` is proven to be a fixnum (guest linear memory lives below 2^48,
+    /// and `|k| <= 2^32` keeps `v` strictly inside the fixnum range), with
+    /// its raw payload already computed in a dominating block. Indexed by
+    /// bottom-scope `LocalId` / `Env` slot. Scoped to the straight-line
+    /// path: saved/restored across every mutually exclusive branch, and
+    /// only pre-`Let` (dominating) facts are restored on shared join-block
+    /// entry, so a fact learned on one path never leaks to another.
+    flow_raw: Vec<Option<cranelift_codegen::ir::Value>>,
+    flow_rng: Vec<Option<IntRange>>,
+    flow_env_raw: Vec<Option<cranelift_codegen::ir::Value>>,
+    flow_env_rng: Vec<Option<IntRange>>,
+    /// Cached SSA values of immutable `env` slot loads defined in `entry_block`
+    /// so they dominate every block in the function (DCE drops unused ones).
+    env_cache: Vec<cranelift_codegen::ir::Value>,
     /// Linear-memory base/len hoisted to SSA values at function entry.
     mem_base: cranelift_codegen::ir::Value,
     mem_len: cranelift_codegen::ir::Value,
+    /// Hoisted `usub_sat(mem_len, W - 1)` exclusive-upper-bounds for
+    /// widths 2/4/8, so every `MemLoad*`/`MemStore*` needs only a single
+    /// `icmp Ult raw, limit` (width 1 compares against `mem_len` itself).
+    mem_limit2: cranelift_codegen::ir::Value,
+    mem_limit4: cranelift_codegen::ir::Value,
+    mem_limit8: cranelift_codegen::ir::Value,
     /// Single (fully tagged) loop header, when no invariant is proven.
     loop_single: Option<cranelift_codegen::ir::Block>,
     /// Dual-loop headers: raw (unboxed params) and boxed (tagged params).
@@ -2045,6 +2286,46 @@ struct FnCompiler<'a> {
     loop_param_raw: Vec<bool>,
     /// Whether the body version currently being emitted is the raw one.
     in_raw_loop: bool,
+    /// Snapshot of lazy-compiled addresses (`None` on the eager path, which
+    /// uses direct calls everywhere): a non-zero entry means the callee is
+    /// already compiled and its `code_table` slot can be loaded without the
+    /// null-check + lazy-compile cold block.
+    compiled_addrs: Option<&'a [usize]>,
+    /// Owning module for single-use `Case.direct` inlining (`None` disables
+    /// inlining and keeps every direct call). Borrowed from the same module
+    /// the current function was lowered from.
+    inline_module: Option<&'a IrModule>,
+    /// Interprocedural range summaries for the owning module (`None` on
+    /// paths that compile without them; all range flow then stays local).
+    summaries: Option<&'a ModuleSummaries>,
+    /// Active inlined `CaseTarget` frames (innermost last). Empty on the
+    /// fast path; depth-bounded by `ir_inline::MAX_INLINE_DEPTH`.
+    inline_stack: Vec<InlineFrame>,
+    /// Total IR nodes inlined into the current function; bounded by
+    /// `ir_inline::MAX_INLINE_GROWTH` so one dispatch function cannot bloat
+    /// unboundedly.
+    inlined_nodes: usize,
+    /// Z-combinator self-loop state (`None` unless this closure is the body
+    /// of a 1-node self-passing wrapper): tail self-calls jump to the
+    /// header instead of allocating and indirect-calling.
+    zloop: Option<ZLoop>,
+    /// Whether this function is a loop function (`zloop`, `loop_single`,
+    /// or `loop_raw` at entry), fixed once at function entry. Selects the
+    /// `MakeDelay` join budget for the whole function — including inside
+    /// join blocks, where `loop_single`/`loop_raw` are temporarily taken —
+    /// so a dependent delay approved with the parent's cap can never be
+    /// re-judged under a smaller one.
+    is_loop_fn: bool,
+    /// Active non-escaping `MakeDelay` join points (innermost last):
+    /// `Force` of a registered local jumps to its shared join block
+    /// instead of indirect-calling a heap `DelayObj`.
+    join_delays: Vec<JoinDelay>,
+    /// Delay functions currently being emitted into join blocks (cycle
+    /// guard: a delay body forcing itself stays on the heap path).
+    active_joins: Vec<FuncId>,
+    /// Hoisted `code_table` base for lazy callees: one entry-block `iconst`
+    /// instead of a 4-instruction 64-bit materialization per call site.
+    code_table_base: Option<cranelift_codegen::ir::Value>,
     closure_sig_ref: SigRef,
     delay_sig_ref: SigRef,
     loop_sig_refs: HashMap<usize, SigRef>,
@@ -2142,11 +2423,25 @@ impl<'a> FnCompiler<'a> {
         fref
     }
 
+    /// Hoisted `code_table` base defined in `entry_block` (dominates all uses).
+    fn emit_code_table_base(&mut self) -> cranelift_codegen::ir::Value {
+        self.code_table_base.expect("lazy code table")
+    }
+
+    fn emit_code_slot(&mut self, func_id: FuncId) -> cranelift_codegen::ir::Value {
+        let base = self.emit_code_table_base();
+        let slot_ptr = self
+            .b
+            .ins()
+            .iadd_imm(base, (func_id as i64) * std::mem::size_of::<usize>() as i64);
+        self.b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), slot_ptr, 0)
+    }
+
     fn emit_closure_code_ptr(&mut self, func_id: FuncId, is_closure: bool) -> cranelift_codegen::ir::Value {
-        if let Some((code_table_ptr, _)) = self.lazy_ctx {
-            let slot_addr = code_table_ptr + (func_id as usize) * std::mem::size_of::<usize>();
-            let slot_ptr = self.b.ins().iconst(types::I64, slot_addr as i64);
-            self.b.ins().load(types::I64, MemFlags::trusted(), slot_ptr, 0)
+        if self.lazy_ctx.is_some() {
+            self.emit_code_slot(func_id)
         } else {
             let fref = self.internal_func_ref(func_id, is_closure);
             self.b.ins().func_addr(types::I64, fref)
@@ -2176,15 +2471,14 @@ impl<'a> FnCompiler<'a> {
         in_tail: bool,
         guaranteed_compiled: bool,
     ) -> Option<cranelift_codegen::ir::Value> {
-        if let Some((code_table_ptr, inner_ptr)) = self.lazy_ctx {
-            let slot_addr = code_table_ptr + (func_id as usize) * std::mem::size_of::<usize>();
-            let slot_ptr = self.b.ins().iconst(types::I64, slot_addr as i64);
-            let loaded_fn = self.b.ins().load(types::I64, MemFlags::trusted(), slot_ptr, 0);
+        if let Some((_, inner_ptr)) = self.lazy_ctx {
+            let loaded_fn = self.emit_code_slot(func_id);
             let fn_ptr = if guaranteed_compiled {
                 loaded_fn
             } else {
                 let is_null = self.b.ins().icmp_imm(IntCC::Equal, loaded_fn, 0);
                 let compile_blk = self.b.create_block();
+                self.b.set_cold_block(compile_blk);
                 let ready_blk = self.b.create_block();
                 self.b.append_block_param(ready_blk, types::I64);
                 self.b
@@ -2339,8 +2633,34 @@ impl<'a> FnCompiler<'a> {
         self.b.block_params(merge_blk)[0]
     }
 
-    fn emit_var_ref(&mut self, v: VarRef) -> cranelift_codegen::ir::Value {
+    /// Map an IR-scope `LocalId` through the innermost active inline
+    /// frame. Outside inlining this is the identity.
+    #[inline]
+    fn map_local(&self, id: LocalId) -> LocalId {
+        self.inline_stack
+            .last()
+            .and_then(|f| f.local_map.get(id as usize).copied())
+            .unwrap_or(id)
+    }
+
+    /// Resolve a `VarRef` from the current emission scope to bottom-scope
+    /// (real caller) slots. Inside an inlined body this threads through the
+    /// innermost frame; frame `env_map` entries are pre-resolved at push
+    /// time, so one step suffices.
+    #[inline]
+    fn resolve_var(&self, v: VarRef) -> VarRef {
         match v {
+            VarRef::Local(id) => VarRef::Local(self.map_local(id)),
+            VarRef::Env(slot) => self
+                .inline_stack
+                .last()
+                .and_then(|f| f.env_map.get(slot as usize).copied())
+                .unwrap_or(VarRef::Env(slot)),
+        }
+    }
+
+    fn emit_var_ref(&mut self, v: VarRef) -> cranelift_codegen::ir::Value {
+        match self.resolve_var(v) {
             // A proven local holds a raw payload; the tagged ABI re-tags it.
             VarRef::Local(id) if self.local_ranges[id as usize].is_some() => {
                 let raw = self.b.use_var(self.locals[id as usize]);
@@ -2348,8 +2668,15 @@ impl<'a> FnCompiler<'a> {
             }
             VarRef::Local(id) => self.b.use_var(self.locals[id as usize]),
             VarRef::Env(slot) => {
-                let flags = MemFlags::trusted();
-                self.b.ins().load(types::I64, flags, self.env_val, (slot * 8) as i32)
+                // `env` is immutable and preloaded in `entry_block` (dominates
+                // all uses; `notrap + readonly` lets Cranelift DCE unused slots).
+                if let Some(&cached) = self.env_cache.get(slot as usize) {
+                    return cached;
+                }
+                let flags = MemFlags::trusted().with_readonly();
+                self.b
+                    .ins()
+                    .load(types::I64, flags, self.env_val, (slot * 8) as i32)
             }
         }
     }
@@ -2362,9 +2689,318 @@ impl<'a> FnCompiler<'a> {
         self.b.inst_results(call)[0]
     }
 
+    /// Proven fact for one `VarRef` in the current emission scope: callee
+    /// `Env` slots read the inlined frame's facts, bottom-scope slots read
+    /// the function's own (summary-seeded) facts. Flow-sensitive facts
+    /// learned on the dominating straight-line path fill the remaining gaps.
+    #[inline]
+    fn range_of_varref(&self, v: VarRef) -> Option<IntRange> {
+        let primary = match (self.inline_stack.last(), v) {
+            (Some(frame), VarRef::Local(i)) => frame
+                .local_map
+                .get(i as usize)
+                .and_then(|m| self.local_ranges.get(*m as usize).copied().flatten()),
+            (Some(frame), VarRef::Env(s)) => {
+                frame.env_ranges.get(s as usize).copied().flatten()
+            }
+            (None, VarRef::Local(i)) => {
+                self.local_ranges.get(i as usize).copied().flatten()
+            }
+            (None, VarRef::Env(s)) => self.env_ranges.get(s as usize).copied().flatten(),
+        };
+        primary.or_else(|| self.flow_range_of(v))
+    }
+
+    /// Flow-sensitive fact for one `VarRef`, resolved to bottom-scope slots.
+    /// `Some` only when a dominating `MemLoad*`/`MemStore*` on this exact
+    /// variable (or a small constant displacement of it) already proved it a
+    /// fixnum on the current straight-line path.
+    #[inline]
+    fn flow_range_of(&self, v: VarRef) -> Option<IntRange> {
+        self.flow_bottom_range(self.resolve_var(v))
+    }
+
+    /// Flow-sensitive fact for an already bottom-scope `VarRef`.
+    #[inline]
+    fn flow_bottom_range(&self, bottom: VarRef) -> Option<IntRange> {
+        match bottom {
+            VarRef::Local(id) => self.flow_rng.get(id as usize).copied().flatten(),
+            VarRef::Env(s) => self.flow_env_rng.get(s as usize).copied().flatten(),
+        }
+    }
+
+    /// Whether any flow-sensitive fact is currently live (when none is,
+    /// range analysis uses the zero-copy fast path).
+    #[inline]
+    fn flow_is_live(&self) -> bool {
+        self.flow_rng.iter().any(Option::is_some)
+            || self.flow_env_rng.iter().any(Option::is_some)
+    }
+
+    /// Snapshot of the flow-sensitive facts, for save/restore across
+    /// mutually exclusive branches. Facts learned inside one branch must
+    /// never leak into a sibling branch or the merge point.
+    fn save_flow(&self) -> FlowSnap {
+        FlowSnap {
+            local_raw: self.flow_raw.clone(),
+            local_rng: self.flow_rng.clone(),
+            env_raw: self.flow_env_raw.clone(),
+            env_rng: self.flow_env_rng.clone(),
+        }
+    }
+
+    fn restore_flow(&mut self, snap: &FlowSnap) {
+        self.flow_raw.clone_from(&snap.local_raw);
+        self.flow_rng.clone_from(&snap.local_rng);
+        self.flow_env_raw.clone_from(&snap.env_raw);
+        self.flow_env_rng.clone_from(&snap.env_rng);
+    }
+
+    /// Drop every flow-sensitive fact. Used on disjoint re-emissions of
+    /// the same IR (dual-loop boxed pass); shared join-block entry instead
+    /// restores only the dominating pre-`Let` facts.
+    fn clear_flow(&mut self) {
+        for slot in self.flow_raw.iter_mut() {
+            *slot = None;
+        }
+        for slot in self.flow_rng.iter_mut() {
+            *slot = None;
+        }
+        for slot in self.flow_env_raw.iter_mut() {
+            *slot = None;
+        }
+        for slot in self.flow_env_rng.iter_mut() {
+            *slot = None;
+        }
+    }
+
+    /// Record a dominating fixnum proof for the base variable of a memory
+    /// address that just accessed memory successfully: success (no trap)
+    /// proves the address is a fixnum in `[0, 2^48)`, which pins
+    /// * `Var(v)` to `IntRange { lo: 0, hi: 1 << 48 }`, and
+    /// * `AddInteger(Var(v), k)` / `AddInteger(k, Var(v))` with
+    ///   `|k| <= 2^32` to `IntRange { lo: -k, hi: (1 << 48) - k }`
+    ///   (if `v + k ∈ [0, 2^48]` and `|k| <= 2^32`, then `v` is a fixnum —
+    ///   the sum can only be in bounds when `v` itself is one).
+    /// The raw payload is derived from the already-computed tagged address
+    /// (valid in the block after the access merges) and dominates every
+    /// later straight-line use. Anything else leaves the tables untouched.
+    fn learn_mem_addr(&mut self, addr_expr: &IrExpr, tagged_addr: cranelift_codegen::ir::Value) {
+        let Some((base, k)) = Self::mem_addr_base(addr_expr) else {
+            return;
+        };
+        let raw_sum = self.b.ins().sshr_imm(tagged_addr, 1);
+        self.learn_insert(base, k, raw_sum);
+    }
+
+    /// Raw-address variant of [`FnCompiler::learn_mem_addr`]: `raw_addr` is
+    /// the already-untagged address payload (proven fast path), so the base
+    /// payload is `raw_addr - k` with no extra shift.
+    fn learn_mem_addr_raw(&mut self, addr_expr: &IrExpr, raw_addr: cranelift_codegen::ir::Value) {
+        let Some((base, k)) = Self::mem_addr_base(addr_expr) else {
+            return;
+        };
+        self.learn_insert(base, k, raw_addr);
+    }
+
+    /// Split a memory address expression into its base variable and constant
+    /// displacement: `Var(v)` gives `(v, 0)`, `AddInteger(Var(v), k)` (either
+    /// order, through `AddSteps`) gives `(v, k)` when `|k| <= 2^32`.
+    fn mem_addr_base(addr_expr: &IrExpr) -> Option<(VarRef, i64)> {
+        const KMAX: i64 = 1i64 << 32;
+        fn strip(mut e: &IrExpr) -> &IrExpr {
+            while let IrExpr::AddSteps { inner, .. } = e {
+                e = inner;
+            }
+            e
+        }
+        match strip(addr_expr) {
+            IrExpr::Var(v) => Some((*v, 0)),
+            IrExpr::SaturatedBuiltin { builtin, args, .. }
+                if matches!(builtin, Builtin::AddInteger) && args.len() == 2 =>
+            {
+                let (l, r) = (strip(&args[0]), strip(&args[1]));
+                match (l, r) {
+                    (IrExpr::Var(v), IrExpr::Fixnum(k))
+                    | (IrExpr::Fixnum(k), IrExpr::Var(v)) => {
+                        if k.abs() > KMAX {
+                            return None;
+                        }
+                        Some((*v, *k))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Shared insert for both learn variants: `raw_sum` is the raw address
+    /// payload valid at the insert point; the raw base is `raw_sum - k`.
+    /// Also propagates one hop through a `Let local = orig + k1` add-origin
+    /// (see `local_add_origin`): a successful access at `local + k` proves
+    /// `orig + (k1 + k) ∈ [0, 2^48)`, and with `|k1 + k| <= 2^32` the origin
+    /// is a fixnum with raw payload `raw_sum - (k1 + k)`. The propagation
+    /// goes through `learn_insert_bottom` directly, so it never recurses.
+    fn learn_insert(
+        &mut self,
+        base: VarRef,
+        k: i64,
+        raw_sum: cranelift_codegen::ir::Value,
+    ) {
+        let bottom = self.resolve_var(base);
+        self.learn_insert_bottom(bottom, k, raw_sum);
+        if let VarRef::Local(id) = bottom {
+            if let Some((orig_bottom, k1)) = self
+                .local_add_origin
+                .get(id as usize)
+                .copied()
+                .flatten()
+            {
+                if orig_bottom != bottom {
+                    if let Some(k_total) = k1.checked_add(k) {
+                        if k_total.abs() <= (1i64 << 32) {
+                            self.learn_insert_bottom(orig_bottom, k_total, raw_sum);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record one bottom-scope fact: `bottom + k` has raw payload
+    /// `raw_sum`, so `bottom` lies in `[-k, 2^48 - k)` with raw payload
+    /// `raw_sum - k`. Never propagates further.
+    fn learn_insert_bottom(
+        &mut self,
+        bottom: VarRef,
+        k: i64,
+        raw_sum: cranelift_codegen::ir::Value,
+    ) {
+        const LIM: i64 = 1i64 << 48;
+        let range = IntRange {
+            lo: -k,
+            hi: LIM - k,
+        };
+        // Raw base = raw address - k, both computed after the merge point.
+        let raw_base = if k == 0 {
+            raw_sum
+        } else {
+            self.b.ins().iadd_imm(raw_sum, -k)
+        };
+        match bottom {
+            VarRef::Local(id) => {
+                let i = id as usize;
+                if self.flow_raw.len() <= i {
+                    self.flow_raw.resize(i + 1, None);
+                    self.flow_rng.resize(i + 1, None);
+                }
+                self.flow_raw[i] = Some(raw_base);
+                self.flow_rng[i] = Some(range);
+            }
+            VarRef::Env(s) => {
+                let i = s as usize;
+                if self.flow_env_raw.len() <= i {
+                    self.flow_env_raw.resize(i + 1, None);
+                    self.flow_env_rng.resize(i + 1, None);
+                }
+                self.flow_env_raw[i] = Some(raw_base);
+                self.flow_env_rng[i] = Some(range);
+            }
+        }
+    }
+
+    /// Proven return range of a forced delay local, via the module
+    /// summaries (set when the `Let` bound the `MakeDelay`).
+    fn force_target_range(&self, expr: &IrExpr) -> Option<IntRange> {
+        let mut cur = expr;
+        while let IrExpr::AddSteps { inner, .. } = cur {
+            cur = inner;
+        }
+        let var = match cur {
+            IrExpr::Var(v) => *v,
+            _ => return None,
+        };
+        let bottom = match self.resolve_var(var) {
+            VarRef::Local(id) => id,
+            // Forcing a delay held in `Env` is rare; stay unproven there.
+            VarRef::Env(_) => return None,
+        };
+        let target = self
+            .local_delay_func
+            .get(bottom as usize)
+            .copied()
+            .flatten()?;
+        self.summaries
+            .and_then(|s| s.fn_ret_ranges.get(target as usize).copied().flatten())
+    }
+
     #[inline]
     fn range_of(&mut self, e: &IrExpr) -> Option<IntRange> {
-        iranges::value_range(e, &mut self.local_ranges, self.constants)
+        match e {
+            IrExpr::Var(v) => self.range_of_varref(*v),
+            IrExpr::CallLoop { func_id, .. } | IrExpr::CallCaseTarget { func_id, .. } => self
+                .summaries
+                .and_then(|s| s.fn_ret_ranges.get(*func_id as usize).copied().flatten()),
+            IrExpr::Force { expr } => self.force_target_range(expr),
+            _ => {
+                if let Some(frame) = self.inline_stack.last() {
+                    // Inside an inlined `CaseTarget` (or join-block) body,
+                    // `Var(Local(i))` names the *callee's* locals, while
+                    // `self.local_ranges` is indexed by bottom-scope (real
+                    // caller) slots. Analyze a translated view so a caller
+                    // proof is never misread as a callee fact (or vice
+                    // versa). `Let`s inside `e` save/restore their own slots,
+                    // so no writeback is needed.
+                    let mut view: Vec<Option<IntRange>> = frame
+                        .local_map
+                        .iter()
+                        .map(|m| self.local_ranges.get(*m as usize).copied().flatten())
+                        .collect();
+                    if self.flow_is_live() {
+                        // Overlay dominating straight-line facts: callee
+                        // locals map to bottom slots; callee `Env` slots map
+                        // through the frame to bottom `VarRef`s.
+                        for (j, m) in frame.local_map.iter().enumerate() {
+                            if view[j].is_none() {
+                                view[j] = self
+                                    .flow_rng
+                                    .get(*m as usize)
+                                    .copied()
+                                    .flatten();
+                            }
+                        }
+                        let mut env_view = frame.env_ranges.clone();
+                        for (t, cap) in frame.env_map.iter().enumerate() {
+                            if t < env_view.len()
+                                && env_view[t].is_none()
+                            {
+                                env_view[t] = self.flow_bottom_range(*cap);
+                            }
+                        }
+                        iranges::value_range(e, &mut view, &env_view, self.constants)
+                    } else {
+                        iranges::value_range(e, &mut view, &frame.env_ranges, self.constants)
+                    }
+                } else if self.flow_is_live() {
+                    let mut locals = self.local_ranges.clone();
+                    for (i, slot) in locals.iter_mut().enumerate() {
+                        if slot.is_none() {
+                            *slot = self.flow_rng.get(i).copied().flatten();
+                        }
+                    }
+                    let mut env = self.env_ranges.clone();
+                    for (s, slot) in env.iter_mut().enumerate() {
+                        if slot.is_none() {
+                            *slot = self.flow_env_rng.get(s).copied().flatten();
+                        }
+                    }
+                    iranges::value_range(e, &mut locals, &env, self.constants)
+                } else {
+                    iranges::value_range(e, &mut self.local_ranges, &self.env_ranges, self.constants)
+                }
+            }
+        }
     }
 
     /// Raw fixnum payload of an integer constant, when it is one.
@@ -2384,6 +3020,35 @@ impl<'a> FnCompiler<'a> {
         in_tail: bool,
         want_raw: bool,
     ) -> Option<cranelift_codegen::ir::Value> {
+        // Non-escaping `MakeDelay` join point: share one Cranelift block for
+        // every tail `Force` instead of heap-allocating a `DelayObj`. Only
+        // in boxed position (raw emission produces a value, while a join
+        // jump leaves the block).
+        if !want_raw {
+            // `AddSteps` wrappers around the `MakeDelay` carry real budget
+            // (the heap path charges them when evaluating `rhs`); the join
+            // path never evaluates `rhs`, so it must charge them explicitly
+            // (see `try_emit_delay_join`).
+            let mut cur = rhs;
+            let mut rhs_wrapper_steps = 0i64;
+            while let IrExpr::AddSteps { steps, inner } = cur {
+                rhs_wrapper_steps += *steps as i64;
+                cur = inner;
+            }
+            if let IrExpr::MakeDelay { func_id, captures } = cur {
+                if let Some(v) = self.try_emit_delay_join(
+                    local,
+                    *func_id,
+                    captures,
+                    body,
+                    steps,
+                    rhs_wrapper_steps,
+                    in_tail,
+                ) {
+                    return v;
+                }
+            }
+        }
         let r = self.range_of(rhs);
         let rhs_val = if r.is_some() {
             self.emit_raw_expr(rhs)?
@@ -2391,15 +3056,394 @@ impl<'a> FnCompiler<'a> {
             self.emit_expr(rhs, false)?
         };
         self.add_steps(steps as i64);
-        self.b.def_var(self.locals[local as usize], rhs_val);
-        let old = std::mem::replace(&mut self.local_ranges[local as usize], r);
+        let mapped = self.map_local(local);
+        self.b.def_var(self.locals[mapped as usize], rhs_val);
+        let old = std::mem::replace(&mut self.local_ranges[mapped as usize], r);
+        // Remember which delay a local holds so `Force` can use the
+        // target's summary return range.
+        let mut cur = rhs;
+        while let IrExpr::AddSteps { inner, .. } = cur {
+            cur = inner;
+        }
+        let delay_func = match cur {
+            IrExpr::MakeDelay { func_id, .. } => Some(*func_id),
+            _ => None,
+        };
+        let old_delay = std::mem::replace(
+            &mut self.local_delay_func[mapped as usize],
+            delay_func,
+        );
+        // Add-origin for one-hop flow propagation (see `learn_insert`):
+        // `local = Var(v) + k` with a small constant `k`.
+        fn strip_steps(mut e: &IrExpr) -> &IrExpr {
+            while let IrExpr::AddSteps { inner, .. } = e {
+                e = inner;
+            }
+            e
+        }
+        let add_origin = match cur {
+            IrExpr::SaturatedBuiltin { builtin, args, .. }
+                if matches!(builtin, Builtin::AddInteger) && args.len() == 2 =>
+            {
+                let (l, r) = (strip_steps(&args[0]), strip_steps(&args[1]));
+                match (l, r) {
+                    (IrExpr::Var(v), IrExpr::Fixnum(k)) | (IrExpr::Fixnum(k), IrExpr::Var(v)) => {
+                        match k.checked_abs() {
+                            Some(a) if a <= (1i64 << 32) => {
+                                Some((self.resolve_var(*v), *k))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let old_add_origin = std::mem::replace(
+            &mut self.local_add_origin[mapped as usize],
+            add_origin,
+        );
         let res = if want_raw {
             self.emit_raw_expr(body)
         } else {
             self.emit_expr(body, in_tail)
         };
-        self.local_ranges[local as usize] = old;
+        self.local_ranges[mapped as usize] = old;
+        self.local_delay_func[mapped as usize] = old_delay;
+        self.local_add_origin[mapped as usize] = old_add_origin;
         res
+    }
+
+    /// Lower a tail Z-combinator self-call `Apply(Apply(e1, e2), next)`
+    /// (both sides resolving to bottom `Env(0)`, the 1-node self-passing
+    /// wrapper checked once in the entry block) to a native loop backedge:
+    /// one predicted-taken branch instead of a `ClosureObj` allocation plus
+    /// two indirect calls per iteration. On guard mismatch the exact
+    /// original two applies run (cold), so any `Env(0)` value stays sound.
+    /// Returns `None` when the shape does not match (normal apply follows).
+    fn try_emit_zloop(
+        &mut self,
+        func: &IrExpr,
+        arg: &IrExpr,
+    ) -> Option<Option<cranelift_codegen::ir::Value>> {
+        let zl = self.zloop?;
+        fn strip(mut e: &IrExpr) -> (&IrExpr, i64) {
+            let mut steps = 0i64;
+            while let IrExpr::AddSteps { steps: s, inner } = e {
+                steps += *s as i64;
+                e = inner;
+            }
+            (e, steps)
+        }
+        let (f1orig, a1orig, outer_func_steps) = match strip(func) {
+            (IrExpr::Apply { func: f1, arg: a1 }, steps) => {
+                (f1.as_ref(), a1.as_ref(), steps)
+            }
+            _ => return None,
+        };
+        let (e1, e2) = match (strip(f1orig).0, strip(a1orig).0) {
+            (IrExpr::Var(e1), IrExpr::Var(e2)) => (*e1, *e2),
+            _ => return None,
+        };
+        if self.resolve_var(e1) != VarRef::Env(0) || self.resolve_var(e2) != VarRef::Env(0) {
+            return None;
+        }
+        // `Env(0)` operands are pure immutable loads (no code, no traps,
+        // no flow facts), so resolving them up front preserves UPLC
+        // evaluation order exactly. Their 1-step variable charges accrue to
+        // `pending_steps` and are flushed inside each path below.
+        let f1v = self.emit_expr(f1orig, false)?;
+        let a1v = self.emit_expr(a1orig, false)?;
+        // `f1orig`/`a1orig` charged their own `AddSteps` wrappers inside
+        // `emit_expr` above; only the wrappers around the whole inner
+        // `Apply` (`outer_func_steps`) are charged here. Flushing before
+        // the guard charges every pre-guard step identically on both
+        // paths and leaves `pending_steps == 0` for each successor.
+        self.add_steps(outer_func_steps);
+        self.flush_steps();
+        // Branch on the entry-block guard FIRST: `next_arg` is arbitrary
+        // guest code and must not run before the guard on the slow path
+        // (standard UPLC evaluates `Apply(Apply(e0, e0), next)` by running
+        // the inner apply before `next_arg`, so a trapping inner apply
+        // must suppress `next_arg` entirely).
+        let zloop_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
+        self.b.ins().brif(zl.is_zloop, zloop_blk, &[], slow_blk, &[]);
+        // Flow facts learned while emitting `next_arg` on one path must
+        // not leak into the other path's emission (SSA values from one
+        // block would not dominate the other).
+        let flow_snap = self.save_flow();
+        // Fast path: `Env(0)` is the pure side-effect-free wrapper, so
+        // evaluating `next_arg` here cannot reorder past any trap/trace.
+        self.b.switch_to_block(zloop_blk);
+        self.b.seal_block(zloop_blk);
+        // Inner `Apply(e0, e0)` (2 steps, flushed before entering the
+        // wrapper) and wrapper `MakeClosure` (1 step, flushed before
+        // `arg` so finite budgets exhaust before a trapping `arg`)
+        // happen before `arg` is evaluated in standard UPLC.
+        self.add_steps(2);
+        self.flush_steps();
+        self.add_steps(1);
+        self.flush_steps();
+        // No early return when `next_arg` diverges: `slow_blk` was
+        // already referenced by the guard branch and must still be
+        // emitted and sealed below.
+        if let Some(next) = self.emit_expr(arg, false) {
+            // Outer `Apply(_, next)` (2 steps).
+            self.add_steps(2);
+            self.flush_steps();
+            self.b.ins().jump(zl.header, &[BlockArg::Value(next)]);
+        }
+        // Slow path (guard mismatch): the exact original two applies in
+        // strict left-to-right order (inner apply first, then `next_arg`,
+        // then the outer apply). The inner apply runs (and may trap)
+        // before `next_arg` is touched. The wrapper really runs here, so
+        // it charges its own `MakeClosure` step: only both `Apply`s (2 + 2).
+        // `pending_steps` was flushed before the guard, but emitting
+        // `arg` on the fast path may have left fresh charges pending;
+        // reset so the slow path starts clean.
+        self.pending_steps = 0;
+        self.restore_flow(&flow_snap);
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        // Inner `Apply(Var(e1), Var(e2))` first: flush its variable and
+        // apply charges before the call, exactly like the boxed path.
+        self.add_steps(2);
+        self.flush_steps();
+        if let Some(inner) = self.emit_apply_vals(f1v, a1v, false) {
+            if let Some(next) = self.emit_expr(arg, false) {
+                self.add_steps(2);
+                self.flush_steps();
+                self.emit_apply_vals(inner, next, true);
+            }
+        }
+        Some(None)
+    }
+
+    /// Lower `Let local = MakeDelay(func_id, captures) in body` to a shared
+    /// join block when the delay is non-escaping (see
+    /// [`delay_is_non_escaping`]). Returns `None` when the heap path must be
+    /// kept (escaping uses, cycle/depth/budget guards, unknown target).
+    ///
+    /// The `Let` + `MakeDelay` step charges are preserved
+    /// (`steps + rhs_wrapper_steps + 1`), each tail `Force` charges the
+    /// variable (`1`) plus the force (`2`) before jumping, so budgeted and
+    /// unbudgeted executions agree bit-for-bit with the heap path.
+    fn try_emit_delay_join(
+        &mut self,
+        local: LocalId,
+        func_id: FuncId,
+        captures: &[VarRef],
+        body: &IrExpr,
+        steps: u32,
+        rhs_wrapper_steps: i64,
+        in_tail: bool,
+    ) -> Option<Option<cranelift_codegen::ir::Value>> {
+        if !in_tail {
+            return None;
+        }
+        let inline_module = self.inline_module?;
+        // A nested delay whose captures name an active join local is a
+        // dependent approved by its parent's escape check: the parent
+        // already proved its eligibility and reserved its growth up front,
+        // so capacity checks (growth and depth) and the escape re-walk are
+        // skipped — an approved dependent can never be rejected here and
+        // fall back to a heap object reading an unbound join local.
+        let is_dependent = captures.iter().any(|c| {
+            matches!(
+                self.resolve_var(*c),
+                VarRef::Local(m) if self.join_delays.iter().any(|j| j.bottom_local == m)
+            )
+        });
+        if !is_dependent {
+            let used_depth = self.inline_stack.len() + self.active_joins.len();
+            if used_depth >= MAX_INLINE_DEPTH {
+                return None;
+            }
+        }
+        // Loop-aware join budget: actual loop functions flatten generously
+        // (per-iteration allocation elimination), while non-loop functions
+        // keep cold delay bodies lazily compiled. `is_loop_fn` is invariant
+        // for the whole function, so a dependent approved by its parent
+        // under this cap is judged under the same cap inside the join block
+        // (where `loop_single`/`loop_raw` are temporarily taken).
+        let (max_body, max_growth) = if self.is_loop_fn {
+            (
+                crate::ir_inline::MAX_JOIN_BODY_NODES,
+                crate::ir_inline::MAX_INLINE_GROWTH,
+            )
+        } else {
+            (
+                crate::ir_inline::MAX_NONLOOP_JOIN_BODY_NODES,
+                crate::ir_inline::MAX_NONLOOP_INLINE_GROWTH,
+            )
+        };
+        // Scope the module borrow: the body is cloned so emission below can
+        // freely reborrow `self`.
+        let (target_num_locals, target_body) = {
+            let target = direct_target(inline_module, func_id)?;
+            if !matches!(target.kind, FuncKind::Delay) {
+                return None;
+            }
+            if target.env_len as usize != captures.len() {
+                return None;
+            }
+            // Cycle guard: a delay body forcing itself stays outlined.
+            if self.active_joins.contains(&func_id) {
+                return None;
+            }
+            // The target body must be small and clean: no `LoopContinue`
+            // (it names the lexically enclosing loop header, which the join
+            // block is not under). `Force` of outer join points is fine.
+            // Per-delay cap plus cumulative per-function growth budget, so
+            // one pathological module cannot bloat any single function.
+            let ScanOutcome::Inline { nodes } =
+                crate::ir_inline::scan_body(&target.body, max_body)
+            else {
+                return None;
+            };
+            if !is_dependent {
+                // Reserve the whole dependent join group up front: every
+                // nested dependent deducts its body from `remaining`, so the
+                // group is eliminated only when it fully fits. Dependents
+                // approved here skip growth accounting when they lower
+                // (their nodes are already reserved), which makes it
+                // impossible for them to fail the growth cap later.
+                if self.inlined_nodes + nodes > max_growth {
+                    return None;
+                }
+                let initial =
+                    max_growth.saturating_sub(self.inlined_nodes + nodes);
+                let mut remaining = initial;
+                // Every use must be a tail `Force` or a capture of a nested
+                // join-eligible `MakeDelay` within the remaining depth
+                // budget.
+                let used_depth = self.inline_stack.len() + self.active_joins.len();
+                let rem_depth = MAX_INLINE_DEPTH - used_depth;
+                let mut next_active = self.active_joins.clone();
+                next_active.push(func_id);
+                if !crate::ir_inline::delay_is_non_escaping_in_module(
+                    local,
+                    body,
+                    in_tail,
+                    inline_module,
+                    &next_active,
+                    rem_depth - 1,
+                    &mut remaining,
+                    max_body,
+                ) {
+                    return None;
+                }
+                self.inlined_nodes += nodes + (initial - remaining);
+            }
+            (target.num_locals, target.body.clone())
+        };
+        // Pre-resolve captures through any active outer frame so the new
+        // frame's `env_map` always names bottom-scope (real caller) slots,
+        // with the matching caller-proven ranges.
+        let (outer_local_map, outer_env_map) = match self.inline_stack.last() {
+            Some(f) => (Some(f.local_map.as_slice()), Some(f.env_map.as_slice())),
+            None => (None, None),
+        };
+        let env_map: Vec<VarRef> = captures
+            .iter()
+            .map(|c| resolve_capture(*c, outer_local_map, outer_env_map))
+            .collect();
+        let env_ranges: Vec<Option<IntRange>> =
+            captures.iter().map(|c| self.range_of_varref(*c)).collect();
+        let mapped = self.map_local(local);
+        // Preserve the exact step accounting of the heap path: `Let` steps
+        // plus the single `MakeDelay` step plus every `AddSteps` wrapper
+        // stripped around `rhs` (the heap path charges them while
+        // evaluating `rhs`; the join path never evaluates it).
+        self.add_steps(steps as i64 + rhs_wrapper_steps + 1);
+        self.join_delays.push(JoinDelay {
+            bottom_local: mapped,
+            env_map,
+            env_ranges,
+            join_blk: None,
+            used: false,
+        });
+        // The binding holds a heap object on the slow path (unproven here);
+        // record the delay target for `Force` return-range facts.
+        let old_range = std::mem::replace(&mut self.local_ranges[mapped as usize], None);
+        let old_delay = std::mem::replace(
+            &mut self.local_delay_func[mapped as usize],
+            Some(func_id),
+        );
+        // Every `Force(local)` is lexically inside `body`, which the `Let`
+        // site strictly dominates, so the flow facts live right before
+        // `body` dominate the shared join block too (SSA values and proven
+        // ranges alike). Snapshot them for the join body below; the slot
+        // for `local` itself is cleared defensively (it is freshly bound
+        // here, so no fact about it can predate the `Let`).
+        let mut pre_body_flow = self.save_flow();
+        if (mapped as usize) < pre_body_flow.local_raw.len() {
+            pre_body_flow.local_raw[mapped as usize] = None;
+            pre_body_flow.local_rng[mapped as usize] = None;
+        }
+        let res = self.emit_expr(body, in_tail);
+        self.local_ranges[mapped as usize] = old_range;
+        self.local_delay_func[mapped as usize] = old_delay;
+        let entry = self.join_delays.pop().expect("join stack balanced");
+        if entry.used {
+            if let Some(v) = res {
+                // Terminate the open fallthrough block from `body` before
+                // switching to the shared join block.
+                self.flush_steps();
+                self.b.ins().return_(&[v]);
+            }
+            let join_blk = entry.join_blk.expect("used join has a block");
+            self.b.switch_to_block(join_blk);
+            self.b.seal_block(join_blk);
+            // Fresh bottom-scope locals for the target's locals; the frame
+            // carries the caller-proven `Env` facts into the join body.
+            let base = self.locals.len();
+            for _ in 0..target_num_locals {
+                self.locals.push(self.b.declare_var(types::I64));
+                self.local_ranges.push(None);
+                self.local_delay_func.push(None);
+                self.local_add_origin.push(None);
+            }
+            let local_map: Vec<LocalId> =
+                (0..target_num_locals).map(|j| (base + j as usize) as LocalId).collect();
+            self.inline_stack.push(InlineFrame {
+                local_map,
+                env_map: entry.env_map,
+                env_ranges: entry.env_ranges,
+            });
+            self.active_joins.push(func_id);
+            // The target body leaves its own loop context behind: its
+            // `CallLoop`s emit as ordinary calls (a delay body never names
+            // the caller's loop headers; `LoopContinue` was rejected above).
+            let saved_single = self.loop_single.take();
+            let saved_raw = self.loop_raw.take();
+            let saved_boxed = self.loop_boxed.take();
+            let saved_in_raw = std::mem::replace(&mut self.in_raw_loop, false);
+            // The join block has one predecessor per `Force` site: facts
+            // learned on only one incoming path do not hold inside, so
+            // branch-local facts are discarded — but facts proven before
+            // the `Let` (`pre_body_flow`) strictly dominate every `Force`
+            // site and therefore the join block, so they are preserved.
+            let flow_snap = self.save_flow();
+            self.restore_flow(&pre_body_flow);
+            let body_val = self.emit_expr(&target_body, true);
+            self.restore_flow(&flow_snap);
+            self.in_raw_loop = saved_in_raw;
+            self.loop_single = saved_single;
+            self.loop_raw = saved_raw;
+            self.loop_boxed = saved_boxed;
+            self.active_joins.pop();
+            self.inline_stack.pop();
+            if let Some(v) = body_val {
+                self.flush_steps();
+                self.b.ins().return_(&[v]);
+            }
+            return Some(None);
+        }
+        Some(res)
     }
 
     /// Emit an expression known (by the caller's proof) to evaluate to a
@@ -2408,9 +3452,42 @@ impl<'a> FnCompiler<'a> {
     /// (preserving every trap) and are unboxed afterwards.
     fn emit_raw_expr(&mut self, e: &IrExpr) -> Option<cranelift_codegen::ir::Value> {
         match e {
-            IrExpr::Var(VarRef::Local(i)) if self.local_ranges[*i as usize].is_some() => {
+            IrExpr::Var(VarRef::Local(i)) => {
+                let mapped = self.map_local(*i);
+                if self.local_ranges[mapped as usize].is_none() {
+                    // Flow-sensitive fallback: a dominating `MemLoad*` /
+                    // `MemStore*` already proved this variable a fixnum and
+                    // stashed its raw payload. Otherwise full boxed
+                    // evaluation, then unbox (the caller's proof guarantees
+                    // the result is a fixnum).
+                    if let Some(raw) =
+                        self.flow_raw.get(mapped as usize).copied().flatten()
+                    {
+                        self.add_steps(1);
+                        return Some(raw);
+                    }
+                    let v = self.emit_expr(e, false)?;
+                    return Some(self.b.ins().sshr_imm(v, 1));
+                }
                 self.add_steps(1);
-                Some(self.b.use_var(self.locals[*i as usize]))
+                Some(self.b.use_var(self.locals[mapped as usize]))
+            }
+            IrExpr::Var(v @ VarRef::Env(_)) => {
+                // `Env` slots are immutable: reuse a dominating raw payload
+                // when one was stashed, else boxed evaluation + unbox.
+                if let Some(raw) = match self.resolve_var(*v) {
+                    VarRef::Local(id) => {
+                        self.flow_raw.get(id as usize).copied().flatten()
+                    }
+                    VarRef::Env(s) => {
+                        self.flow_env_raw.get(s as usize).copied().flatten()
+                    }
+                } {
+                    self.add_steps(1);
+                    return Some(raw);
+                }
+                let v = self.emit_expr(e, false)?;
+                Some(self.b.ins().sshr_imm(v, 1))
             }
             IrExpr::Fixnum(n) => {
                 self.add_steps(1);
@@ -2459,11 +3536,16 @@ impl<'a> FnCompiler<'a> {
                 // comparison; otherwise full `Bool` discrimination (with the
                 // type-error arm), exactly like the tagged path.
                 enum RawCond {
-                    Fused(cranelift_codegen::ir::Value),
+                    Fused(cranelift_codegen::ir::Value, i64, i64),
                     Bool(cranelift_codegen::ir::Value),
                 }
-                let cond_v = match self.raw_condition(cond) {
-                    CondEmit::Pred(pred) => RawCond::Fused(pred),
+                let cond_v = match self.raw_condition(cond, true) {
+                    CondEmit::Pred(pred) => RawCond::Fused(pred, 0, 0),
+                    CondEmit::FusedIf01 {
+                        pred,
+                        then_steps,
+                        else_steps,
+                    } => RawCond::Fused(pred, then_steps, else_steps),
                     CondEmit::Diverged => return None,
                     CondEmit::NotProven => RawCond::Bool(self.emit_expr(cond, false)?),
                 };
@@ -2479,9 +3561,10 @@ impl<'a> FnCompiler<'a> {
                 let else_blk = self.b.create_block();
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
-                match cond_v {
-                    RawCond::Fused(pred) => {
+                let (then_side_steps, else_side_steps) = match cond_v {
+                    RawCond::Fused(pred, then_steps, else_steps) => {
                         self.b.ins().brif(pred, then_blk, &[], else_blk, &[]);
+                        (then_steps, else_steps)
                     }
                     RawCond::Bool(c_val) => {
                         let check_false_blk = self.b.create_block();
@@ -2499,23 +3582,33 @@ impl<'a> FnCompiler<'a> {
                         self.b.switch_to_block(err_blk);
                         self.b.seal_block(err_blk);
                         self.emit_type_error(1);
+                        (0, 0)
                     }
-                }
+                };
+                // Fused `IfThenElse(1, 0)` core steps: the skipped inner
+                // branch charges only on its taken side (see
+                // `CondEmit::FusedIf01`). Flow facts are path-local across
+                // the fork.
+                let flow_snap = self.save_flow();
                 self.b.switch_to_block(then_blk);
                 self.b.seal_block(then_blk);
+                self.add_steps(then_side_steps);
                 let mut merged = false;
                 if let Some(v) = self.emit_raw_expr(then_branch) {
                     self.flush_steps();
                     self.b.ins().jump(merge_blk, &[BlockArg::Value(v)]);
                     merged = true;
                 }
+                self.restore_flow(&flow_snap);
                 self.b.switch_to_block(else_blk);
                 self.b.seal_block(else_blk);
+                self.add_steps(else_side_steps);
                 if let Some(v) = self.emit_raw_expr(else_branch) {
                     self.flush_steps();
                     self.b.ins().jump(merge_blk, &[BlockArg::Value(v)]);
                     merged = true;
                 }
+                self.restore_flow(&flow_snap);
                 self.b.seal_block(merge_blk);
                 if merged {
                     self.b.switch_to_block(merge_blk);
@@ -2547,11 +3640,147 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// Whether `raw_condition(cond, false)` would commit (return `Pred`
+    /// or `Diverged` rather than `NotProven`): the `cond` head, after
+    /// `AddSteps` wrappers, is a two-operand integer comparison whose
+    /// operands both have proven ranges. Pure check — emits no IR and
+    /// mutates no `pending_steps` — so callers can charge pre-condition
+    /// steps before committing to the raw emission.
+    fn can_raw_cmp(&mut self, cond: &IrExpr) -> bool {
+        let mut cur = cond;
+        while let IrExpr::AddSteps { inner, .. } = cur {
+            cur = inner;
+        }
+        match cur {
+            IrExpr::SaturatedBuiltin { builtin, args, .. }
+                if matches!(
+                    builtin,
+                    Builtin::EqualsInteger
+                        | Builtin::LessThanInteger
+                        | Builtin::LessThanEqualsInteger
+                ) && args.len() == 2 =>
+            {
+                self.range_of(&args[0]).is_some() && self.range_of(&args[1]).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Fuse `EqualsInteger(IfThenElse(c, 1, 0), k)` (and the mirrored
+    /// operand/branch orders) directly into `c`'s predicate, skipping both
+    /// `Bool` materializations. Returns `None` when the shape does not
+    /// match; otherwise the fused predicate (or `Diverged`/`NotProven` when
+    /// the inner condition does not fuse). Step accounting matches the boxed
+    /// path exactly: wrapper steps plus the inner `if` and `==` charges.
+    fn fused_if01_eq(
+        &mut self,
+        args: &[IrExpr],
+        eq_steps: u32,
+        wrapper_steps: i64,
+    ) -> Option<CondEmit> {
+        fn strip(mut e: &IrExpr) -> (&IrExpr, i64) {
+            let mut s = 0i64;
+            while let IrExpr::AddSteps { steps, inner } = e {
+                s += *steps as i64;
+                e = inner;
+            }
+            (e, s)
+        }
+        for (a, b) in [(0usize, 1usize), (1, 0)] {
+            let (ia, a_steps) = strip(&args[a]);
+            let IrExpr::IfThenElse {
+                cond: c,
+                then_branch,
+                else_branch,
+                steps: iff_steps,
+            } = ia
+            else {
+                continue;
+            };
+            let (ib, b_steps) = strip(&args[b]);
+            let IrExpr::Fixnum(k) = ib else { continue };
+            if !(*k == 0 || *k == 1) {
+                continue;
+            }
+            let (t, t_steps) = strip(then_branch);
+            let (e, e_steps) = strip(else_branch);
+            let (tv, ev) = match (t, e) {
+                (IrExpr::Fixnum(tv), IrExpr::Fixnum(ev)) => (*tv, *ev),
+                _ => continue,
+            };
+            if !((tv == 1 && ev == 0) || (tv == 0 && ev == 1)) {
+                continue;
+            }
+            // Probe first with the pure eligibility check: when it fails,
+            // no steps have been added and the boxed fallback charges the
+            // wrappers exactly once. When it succeeds, fusion is committed
+            // (`raw_condition(c, false)` below can only return `Pred` or
+            // `Diverged`; `allow_if01 = false` keeps a nested fused result
+            // from being discarded and `c` evaluated twice), so the
+            // pre-`c` charges land BEFORE `c` evaluates, in exact UPLC
+            // left-to-right order, and survive a diverging `c`.
+            if !self.can_raw_cmp(c) {
+                continue;
+            }
+            self.add_steps(wrapper_steps);
+            if a == 1 {
+                // `Fixnum(k)` is the LEFT operand: evaluated before the
+                // `IfThenElse` (charge its wrappers plus the core now).
+                self.add_steps(b_steps + 1);
+            }
+            self.add_steps(a_steps);
+            if self.track_budget {
+                self.flush_steps();
+            }
+            let inner = match self.raw_condition(c, false) {
+                CondEmit::Pred(p) => p,
+                CondEmit::Diverged => return Some(CondEmit::Diverged),
+                _ => unreachable!("can_raw_cmp guaranteed Pred or Diverged"),
+            };
+            if a == 0 {
+                // `Fixnum(k)` is the RIGHT operand: evaluated only after
+                // the `IfThenElse` completes.
+                self.add_steps(b_steps + 1);
+            }
+            // The skipped inner branch costs its wrappers plus the
+            // `Fixnum` core on exactly one taken path (charged per-side by
+            // the caller). When `pred` is inverted, the taken
+            // (`pred`-true) branch is the inner `else` branch, and vice
+            // versa.
+            let (if_cpu, if_mem) = cost::builtin_cost(Builtin::IfThenElse);
+            let (eq_cpu, eq_mem) = cost::builtin_cost(Builtin::EqualsInteger);
+            let total = self.take_steps() + (*iff_steps as i64) + (eq_steps as i64);
+            if self.track_budget {
+                self.emit_charge_budget(
+                    total * cost::STEP_CPU + if_cpu + eq_cpu,
+                    total * cost::STEP_MEM + if_mem + eq_mem,
+                );
+            }
+            let inverted = (tv == 1) != (*k == 1);
+            let pred = if inverted {
+                self.b.ins().bxor_imm(inner, 1)
+            } else {
+                inner
+            };
+            let (then_steps, else_steps) = if inverted {
+                (e_steps + 1, t_steps + 1)
+            } else {
+                (t_steps + 1, e_steps + 1)
+            };
+            return Some(CondEmit::FusedIf01 {
+                pred,
+                then_steps,
+                else_steps,
+            });
+        }
+        None
+    }
+
     /// Fuse an integer comparison into a branch predicate, skipping the
     /// `Bool` materialization and the tag diamond. Probing is side-effect free
     /// on `CondEmit::NotProven`; operand divergence returns `CondEmit::Diverged`
     /// so callers never retry into a terminated block.
-    fn raw_condition(&mut self, cond: &IrExpr) -> CondEmit {
+    fn raw_condition(&mut self, cond: &IrExpr, allow_if01: bool) -> CondEmit {
         let mut cur = cond;
         let mut wrapper_steps: i64 = 0;
         while let IrExpr::AddSteps { steps, inner } = cur {
@@ -2567,6 +3796,11 @@ impl<'a> FnCompiler<'a> {
                         | Builtin::LessThanEqualsInteger
                 ) && args.len() == 2 =>
             {
+                if allow_if01 && *builtin == Builtin::EqualsInteger {
+                    if let Some(fused) = self.fused_if01_eq(args, *steps, wrapper_steps) {
+                        return fused;
+                    }
+                }
                 let (ar, br) = (self.range_of(&args[0]), self.range_of(&args[1]));
                 if ar.is_none() || br.is_none() {
                     return CondEmit::NotProven;
@@ -2674,6 +3908,42 @@ impl<'a> FnCompiler<'a> {
                     || iranges::builtin_range(b_kind, &rs).is_none()
                 {
                     return ProvenEmit::NotProven;
+                }
+                // Zero-cost identity: `x + 0`, `x - 0`, `x | 0`, `x ^ 0`
+                // with `x: I32` is just `x` — the i32 reduction the operation
+                // would perform is already the identity on `x`, so zero
+                // arithmetic is emitted (steps still charged).
+                if matches!(
+                    b_kind,
+                    Builtin::I32Add | Builtin::I32Sub | Builtin::I32Or | Builtin::I32Xor
+                ) {
+                    for (x, z) in [(0usize, 1usize), (1, 0)] {
+                        if rs[z]
+                            != (Some(IntRange {
+                                lo: 0,
+                                hi: 0,
+                            }))
+                            || !rs[x].is_some_and(|r| IntRange::I32.contains(r))
+                        {
+                            continue;
+                        }
+                        // `0 - x` is not the identity.
+                        if b_kind == Builtin::I32Sub && x != 0 {
+                            continue;
+                        }
+                        // Evaluate both operands in order (preserving every
+                        // step charge and trap) and keep only the value: the
+                        // dead zero is dropped by Cranelift's DCE.
+                        let Some(first) = self.emit_raw_expr(&args[0]) else {
+                            return ProvenEmit::Diverged;
+                        };
+                        let Some(second) = self.emit_raw_expr(&args[1]) else {
+                            return ProvenEmit::Diverged;
+                        };
+                        let v = if x == 0 { first } else { second };
+                        self.charge_saturated(b_kind, steps);
+                        return ProvenEmit::RawInt(v);
+                    }
                 }
                 let Some(a) = self.emit_raw_expr(&args[0]) else {
                     return ProvenEmit::Diverged;
@@ -2917,16 +4187,14 @@ impl<'a> FnCompiler<'a> {
                     return ProvenEmit::Diverged;
                 };
                 self.charge_saturated(b_kind, steps);
-                let end = self.b.ins().iadd_imm(raw, width);
-                let raw_nn = self
+                // Single unsigned compare against the hoisted saturating
+                // limit: exact for every mem_len (incl. 0 and mem_len < width)
+                // and every raw (negative wraps huge and fails).
+                let limit = self.mem_limit_for(width);
+                let fast_ok = self
                     .b
                     .ins()
-                    .icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
-                let in_bounds = self
-                    .b
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThanOrEqual, end, self.mem_len);
-                let fast_ok = self.b.ins().band(raw_nn, in_bounds);
+                    .icmp(IntCC::UnsignedLessThan, raw, limit);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
                 self.b.set_cold_block(slow_blk);
@@ -2977,6 +4245,9 @@ impl<'a> FnCompiler<'a> {
                 self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_raw)]);
                 self.b.switch_to_block(merge_blk);
                 self.b.seal_block(merge_blk);
+                // Pin the address base for the straight-line continuation:
+                // reaching the merge proves the access succeeded.
+                self.learn_mem_addr_raw(&args[0], raw);
                 ProvenEmit::RawInt(self.b.block_params(merge_blk)[0])
             }
             Builtin::MemStore8 | Builtin::MemStore16 | Builtin::MemStore32 | Builtin::MemStore64 => {
@@ -3000,16 +4271,13 @@ impl<'a> FnCompiler<'a> {
                     return ProvenEmit::Diverged;
                 };
                 self.charge_saturated(b_kind, steps);
-                let end = self.b.ins().iadd_imm(raw, width);
-                let raw_nn = self
+                // Single unsigned compare against the hoisted saturating
+                // limit (exact for every mem_len and raw; see MemLoad above).
+                let limit = self.mem_limit_for(width);
+                let fast_ok = self
                     .b
                     .ins()
-                    .icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
-                let in_bounds = self
-                    .b
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThanOrEqual, end, self.mem_len);
-                let fast_ok = self.b.ins().band(raw_nn, in_bounds);
+                    .icmp(IntCC::UnsignedLessThan, raw, limit);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
                 self.b.set_cold_block(slow_blk);
@@ -3052,10 +4320,37 @@ impl<'a> FnCompiler<'a> {
                 self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
                 self.b.switch_to_block(merge_blk);
                 self.b.seal_block(merge_blk);
+                self.learn_mem_addr_raw(&args[0], raw);
                 ProvenEmit::Tagged(self.b.block_params(merge_blk)[0])
             }
             _ => ProvenEmit::NotProven,
         }
+    }
+
+    /// Exclusive-upper-bound for a memory access of `width` bytes:
+    /// `mem_len` itself for width 1, else the hoisted
+    /// `usub_sat(mem_len, width - 1)`. `raw Ult limit` is exactly
+    /// `raw >= 0 && raw + width <= mem_len`.
+    #[inline]
+    fn mem_limit_for(&self, width: i64) -> cranelift_codegen::ir::Value {
+        match width {
+            1 => self.mem_len,
+            2 => self.mem_limit2,
+            4 => self.mem_limit4,
+            _ => self.mem_limit8,
+        }
+    }
+
+    /// Whether `func_id` was already compiled when the current function was
+    /// compiled: its `code_table` slot is then known non-zero, so the
+    /// null-check + lazy-compile cold block can be skipped (a later compile
+    /// can never reset the slot, and a still-uncompiled callee keeps the
+    /// checked path).
+    #[inline]
+    fn is_compiled(&self, func_id: FuncId) -> bool {
+        self.compiled_addrs
+            .and_then(|addrs| addrs.get(func_id as usize).copied())
+            .is_some_and(|addr| addr != 0)
     }
 
     /// Shared take-steps + builtin-cost charge used by every proven/raw path,
@@ -3230,6 +4525,94 @@ impl<'a> FnCompiler<'a> {
                 self.emit_expr(inner, in_tail)
             }
             IrExpr::Apply { func, arg } => {
+                // Z-combinator tail self-call: `Apply(Apply(e, e), next)`
+                // with both sides resolving to bottom `Env(0)`.
+                if in_tail {
+                    if let Some(v) = self.try_emit_zloop(func, arg) {
+                        return v;
+                    }
+                }
+                // Direct `Apply(MakeClosure(func_id, captures), arg)`:
+                // the callee and its environment are known statically, so
+                // skip the `ClosureObj` header allocation, tag check, and
+                // indirect code-pointer load entirely. Evaluation order is
+                // preserved: capture resolution is pure (no traps, no
+                // charges), the `MakeClosure` step (plus any `AddSteps`
+                // wrappers) is charged BEFORE `arg` evaluates — exactly
+                // like the boxed path, where trapping in `arg` still
+                // leaves the closure charge in `pending_steps` — then
+                // `arg` runs, the `Apply` charge is flushed, and only the
+                // env buffer is allocated. `emit_call_func` performs the
+                // error check itself in non-tail position.
+                {
+                    let mut func_cur = func.as_ref();
+                    let mut func_steps = 0i64;
+                    while let IrExpr::AddSteps { steps, inner } = func_cur {
+                        func_steps += *steps as i64;
+                        func_cur = inner;
+                    }
+                    if let IrExpr::MakeClosure { func_id, captures } = func_cur {
+                        let cap_vals: Vec<_> =
+                            captures.iter().map(|c| self.emit_var_ref(*c)).collect();
+                        self.add_steps(func_steps + 1);
+                        let a_val = self.emit_expr(arg, false)?;
+                        self.add_steps(2);
+                        self.flush_steps();
+                        let env_ptr = if cap_vals.is_empty() {
+                            self.b.ins().iconst(types::I64, 0)
+                        } else {
+                            let ep = self.emit_bump_alloc(cap_vals.len() * 8);
+                            let flags = MemFlags::trusted();
+                            for (idx, cv) in cap_vals.into_iter().enumerate() {
+                                self.b.ins().store(flags, cv, ep, (idx * 8) as i32);
+                            }
+                            ep
+                        };
+                        let guaranteed = *func_id == self.current_func_id
+                            || self.is_compiled(*func_id);
+                        if self.lazy_ctx.is_some() && !guaranteed {
+                            // Lazy mode: an uncompiled closure's code slot
+                            // holds the dispatch trampoline (non-zero), so
+                            // `emit_call_func`'s null check can never fire —
+                            // and the trampoline would read a closure
+                            // header at `env_ptr - 16` that this fast path
+                            // deliberately does not build. Resolve the real
+                            // callee directly instead (`rt_lazy_compile`
+                            // returns the cached address once compiled).
+                            let (_, inner_ptr) = self.lazy_ctx.unwrap();
+                            let lazy_ref = self.rt_ref(RtHelper::LazyCompile, 2, true);
+                            let inner_v = self.b.ins().iconst(types::I64, inner_ptr as i64);
+                            let fid_v = self.b.ins().iconst(types::I64, *func_id as i64);
+                            let c = self.b.ins().call(lazy_ref, &[inner_v, fid_v]);
+                            let fn_ptr = self.b.inst_results(c)[0];
+                            if in_tail {
+                                self.b.ins().return_call_indirect(
+                                    self.closure_sig_ref,
+                                    fn_ptr,
+                                    &[self.ctx_val, env_ptr, a_val],
+                                );
+                                return None;
+                            }
+                            let call = self.b.ins().call_indirect(
+                                self.closure_sig_ref,
+                                fn_ptr,
+                                &[self.ctx_val, env_ptr, a_val],
+                            );
+                            let res = self.b.inst_results(call)[0];
+                            self.emit_err_check(res);
+                            return Some(res);
+                        }
+                        return self.emit_call_func(
+                            *func_id,
+                            self.closure_sig_ref,
+                            Some(true),
+                            None,
+                            &[self.ctx_val, env_ptr, a_val],
+                            in_tail,
+                            guaranteed,
+                        );
+                    }
+                }
                 let f_val = self.emit_expr(func, false)?;
                 let a_val = self.emit_expr(arg, false)?;
                 self.add_steps(2);
@@ -3237,6 +4620,37 @@ impl<'a> FnCompiler<'a> {
                 self.emit_apply_vals(f_val, a_val, in_tail)
             }
             IrExpr::Force { expr } => {
+                // Join-point force: a single jump to the shared block. The
+                // eligibility walk guarantees tail position (any mismatch
+                // falls through to the boxed path, which fails loudly on
+                // the unbound join local instead of miscompiling).
+                if let IrExpr::Var(vr) = expr.as_ref() {
+                    let bottom = match self.resolve_var(*vr) {
+                        VarRef::Local(m) => Some(m),
+                        VarRef::Env(_) => None,
+                    };
+                    if let Some(idx) = bottom.and_then(|m| {
+                        self.join_delays.iter().position(|j| j.bottom_local == m)
+                    }) {
+                        if in_tail {
+                            // Mirror the heap path exactly: evaluating the
+                            // variable costs 1 step, the `Force` itself 2.
+                            self.add_steps(1 + 2);
+                            self.flush_steps();
+                            let jb = match self.join_delays[idx].join_blk {
+                                Some(blk) => blk,
+                                None => {
+                                    let blk = self.b.create_block();
+                                    self.join_delays[idx].join_blk = Some(blk);
+                                    blk
+                                }
+                            };
+                            self.join_delays[idx].used = true;
+                            self.b.ins().jump(jb, &[]);
+                            return None;
+                        }
+                    }
+                }
                 let d_val = self.emit_expr(expr, false)?;
                 self.add_steps(2);
                 self.flush_steps();
@@ -3250,8 +4664,12 @@ impl<'a> FnCompiler<'a> {
                 // Proven-fixnum fast path: branchless (or single-guard) raw
                 // evaluation, re-tagged for the ABI.
                 match self.emit_proven_saturated(*builtin, args, *steps) {
-                    ProvenEmit::RawInt(raw) => return Some(self.b.ins().ishl_imm(raw, 1)),
-                    ProvenEmit::Tagged(v) => return Some(v),
+                    ProvenEmit::RawInt(raw) => {
+                        return Some(self.b.ins().ishl_imm(raw, 1));
+                    }
+                    ProvenEmit::Tagged(v) => {
+                        return Some(v);
+                    }
                     ProvenEmit::Diverged => return None,
                     ProvenEmit::NotProven => {}
                 }
@@ -3267,7 +4685,31 @@ impl<'a> FnCompiler<'a> {
                         total_steps * cost::STEP_MEM + b_mem,
                     );
                 }
-                Some(self.emit_saturated_builtin(*builtin, &arg_vals))
+                let res = self.emit_saturated_builtin(*builtin, &arg_vals);
+                // Flow-sensitive learning: a successful `MemLoad*` /
+                // `MemStore*` (any error diverts to the error block, so
+                // reaching here proves the access succeeded) pins the
+                // address base as a dominating fixnum fact for the
+                // straight-line continuation.
+                match builtin {
+                    Builtin::MemLoadI8
+                    | Builtin::MemLoadU8
+                    | Builtin::MemLoadI16
+                    | Builtin::MemLoadU16
+                    | Builtin::MemLoadI32
+                    | Builtin::MemLoadU32
+                    | Builtin::MemLoadI64
+                    | Builtin::MemStore8
+                    | Builtin::MemStore16
+                    | Builtin::MemStore32
+                    | Builtin::MemStore64 => {
+                        if let Some(addr_expr) = args.first() {
+                            self.learn_mem_addr(addr_expr, arg_vals[0]);
+                        }
+                    }
+                    _ => {}
+                }
+                Some(res)
             }
             IrExpr::IfThenElse {
                 cond,
@@ -3277,12 +4719,17 @@ impl<'a> FnCompiler<'a> {
             } => {
                 // Fused integer-comparison branch: no `Bool` value, no tag
                 // diamond, no error block. Proven sound by the operand facts.
-                let fused_pred = match self.raw_condition(cond) {
-                    CondEmit::Pred(pred) => Some(pred),
+                let fused_pred = match self.raw_condition(cond, true) {
+                    CondEmit::Pred(pred) => Some((pred, 0i64, 0i64)),
+                    CondEmit::FusedIf01 {
+                        pred,
+                        then_steps,
+                        else_steps,
+                    } => Some((pred, then_steps, else_steps)),
                     CondEmit::Diverged => return None,
                     CondEmit::NotProven => None,
                 };
-                if let Some(pred) = fused_pred {
+                if let Some((pred, then_side_steps, else_side_steps)) = fused_pred {
                     let (b_cpu, b_mem) = cost::builtin_cost(Builtin::IfThenElse);
                     let total_steps = self.take_steps() + (*steps as i64);
                     if self.track_budget {
@@ -3301,8 +4748,13 @@ impl<'a> FnCompiler<'a> {
                         None
                     };
                     self.b.ins().brif(pred, then_blk, &[], else_blk, &[]);
+                    // Flow-sensitive facts are path-local: save across the
+                    // fork so facts learned in one arm never leak into the
+                    // other arm or the merge point.
+                    let flow_snap = self.save_flow();
                     self.b.switch_to_block(then_blk);
                     self.b.seal_block(then_blk);
+                    self.add_steps(then_side_steps);
                     let mut merged = false;
                     if let Some(v) = self.emit_expr(then_branch, in_tail) {
                         self.flush_steps();
@@ -3313,8 +4765,10 @@ impl<'a> FnCompiler<'a> {
                             self.b.ins().return_(&[v]);
                         }
                     }
+                    self.restore_flow(&flow_snap);
                     self.b.switch_to_block(else_blk);
                     self.b.seal_block(else_blk);
+                    self.add_steps(else_side_steps);
                     if let Some(v) = self.emit_expr(else_branch, in_tail) {
                         self.flush_steps();
                         if let Some(mb) = merge_blk {
@@ -3324,6 +4778,7 @@ impl<'a> FnCompiler<'a> {
                             self.b.ins().return_(&[v]);
                         }
                     }
+                    self.restore_flow(&flow_snap);
                     if let (Some(mb), true) = (merge_blk, merged) {
                         self.b.switch_to_block(mb);
                         self.b.seal_block(mb);
@@ -3365,6 +4820,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.seal_block(err_blk);
                 self.emit_type_error(1);
 
+                let flow_snap = self.save_flow();
                 self.b.switch_to_block(then_blk);
                 self.b.seal_block(then_blk);
                 let then_res = self.emit_expr(then_branch, in_tail);
@@ -3379,6 +4835,7 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
 
+                self.restore_flow(&flow_snap);
                 self.b.switch_to_block(else_blk);
                 self.b.seal_block(else_blk);
                 let else_res = self.emit_expr(else_branch, in_tail);
@@ -3391,6 +4848,7 @@ impl<'a> FnCompiler<'a> {
                         self.b.ins().return_(&[v]);
                     }
                 }
+                self.restore_flow(&flow_snap);
 
                 if let (Some(mb), true) = (merge_blk, merged) {
                     self.b.switch_to_block(mb);
@@ -3452,6 +4910,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.seal_block(err_blk);
                 self.emit_type_error(2);
 
+                let flow_snap = self.save_flow();
                 let mut merged = false;
                 self.b.switch_to_block(nil_blk);
                 self.b.seal_block(nil_blk);
@@ -3465,6 +4924,7 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
 
+                self.restore_flow(&flow_snap);
                 self.b.switch_to_block(cons_blk);
                 self.b.seal_block(cons_blk);
                 if let Some(v) = self.emit_expr(cons_branch, in_tail) {
@@ -3476,6 +4936,7 @@ impl<'a> FnCompiler<'a> {
                         self.b.ins().return_(&[v]);
                     }
                 }
+                self.restore_flow(&flow_snap);
 
                 if let (Some(mb), true) = (merge_blk, merged) {
                     self.b.switch_to_block(mb);
@@ -3512,6 +4973,7 @@ impl<'a> FnCompiler<'a> {
                 let (obj_ptr, fields_len, merge_blk, branch_blks) =
                     self.emit_case_prologue(scrutinee, branches.len(), in_tail)?;
                 let mut any_merged = false;
+                let flow_snap = self.save_flow();
                 for (branch, bblk) in branches.iter().zip(branch_blks.into_iter()) {
                     self.b.switch_to_block(bblk);
                     self.b.seal_block(bblk);
@@ -3525,25 +4987,35 @@ impl<'a> FnCompiler<'a> {
 
                         self.b.switch_to_block(direct_blk);
                         self.b.seal_block(direct_blk);
-                        self.add_steps(2 * k);
-                        self.flush_steps();
+                        if let Some(merged) =
+                            self.try_inline_direct(direct, obj_ptr, in_tail, merge_blk)
+                        {
+                            any_merged |= merged;
+                        } else {
+                            self.add_steps(2 * k);
+                            self.flush_steps();
 
-                        let env_ptr = self.emit_env_alloc(&direct.captures);
-                        let fields_ptr = self.b.ins().iadd_imm(obj_ptr, CONSTR_HEADER_SIZE as i64);
-                        if let Some(res) = self.emit_call_func(
-                            direct.func_id,
-                            self.closure_sig_ref,
-                            Some(true),
-                            None,
-                            &[self.ctx_val, env_ptr, fields_ptr],
-                            in_tail,
-                            false,
-                        ) {
-                            let mb = merge_blk.unwrap();
-                            self.b.ins().jump(mb, &[BlockArg::Value(res)]);
-                            any_merged = true;
+                            let env_ptr = self.emit_env_alloc(&direct.captures);
+                            let fields_ptr =
+                                self.b.ins().iadd_imm(obj_ptr, CONSTR_HEADER_SIZE as i64);
+                            let direct_compiled = self.is_compiled(direct.func_id);
+                            if let Some(res) = self.emit_call_func(
+                                direct.func_id,
+                                self.closure_sig_ref,
+                                Some(true),
+                                None,
+                                &[self.ctx_val, env_ptr, fields_ptr],
+                                in_tail,
+                                direct_compiled,
+                            ) {
+                                let mb = merge_blk.unwrap();
+                                self.b.ins().jump(mb, &[BlockArg::Value(res)]);
+                                any_merged = true;
+                            }
                         }
 
+                        // The direct and fallback arms are mutually exclusive.
+                        self.restore_flow(&flow_snap);
                         self.b.switch_to_block(fallback_blk);
                         self.b.seal_block(fallback_blk);
                         if self.emit_case_fallback(&branch.fallback, obj_ptr, fields_len, in_tail, merge_blk) {
@@ -3552,7 +5024,10 @@ impl<'a> FnCompiler<'a> {
                     } else if self.emit_case_fallback(&branch.fallback, obj_ptr, fields_len, in_tail, merge_blk) {
                         any_merged = true;
                     }
+                    // Branches are mutually exclusive: reset for the next one.
+                    self.restore_flow(&flow_snap);
                 }
+                self.restore_flow(&flow_snap);
 
                 if let (Some(mb), true) = (merge_blk, any_merged) {
                     self.b.switch_to_block(mb);
@@ -3570,6 +5045,7 @@ impl<'a> FnCompiler<'a> {
                     self.emit_case_prologue(scrutinee, branches.len(), in_tail)?;
                 let flags = MemFlags::trusted();
                 let mut any_merged = false;
+                let flow_snap = self.save_flow();
                 for (branch, bblk) in branches.iter().zip(branch_blks.into_iter()) {
                     self.b.switch_to_block(bblk);
                     self.b.seal_block(bblk);
@@ -3582,6 +5058,21 @@ impl<'a> FnCompiler<'a> {
 
                     self.b.switch_to_block(direct_blk);
                     self.b.seal_block(direct_blk);
+                    // Field locals name the current emission scope: inside
+                    // an inlined body they must go through `map_local`
+                    // (reads via `Var` already do), or the field value
+                    // lands in the caller's like-numbered slot. The bound
+                    // slots hold fresh heap field values, so any proven
+                    // range/delay/add-origin/flow facts for them are saved
+                    // and cleared while the body emits, then restored.
+                    let mut saved_facts: Vec<(
+                        LocalId,
+                        Option<IntRange>,
+                        Option<FuncId>,
+                        Option<(VarRef, i64)>,
+                        Option<cranelift_codegen::ir::Value>,
+                        Option<IntRange>,
+                    )> = Vec::with_capacity(branch.field_locals.len());
                     if k > 0 {
                         self.add_steps(2 * k);
                         for (j, &loc) in branch.field_locals.iter().enumerate() {
@@ -3591,10 +5082,42 @@ impl<'a> FnCompiler<'a> {
                                 obj_ptr,
                                 (CONSTR_HEADER_SIZE + j * 8) as i32,
                             );
-                            self.b.def_var(self.locals[loc as usize], fv);
+                            let mapped = self.map_local(loc);
+                            self.b.def_var(self.locals[mapped as usize], fv);
+                            saved_facts.push((
+                                mapped,
+                                self.local_ranges[mapped as usize],
+                                self.local_delay_func[mapped as usize],
+                                self.local_add_origin[mapped as usize],
+                                self.flow_raw.get(mapped as usize).copied().flatten(),
+                                self.flow_rng.get(mapped as usize).copied().flatten(),
+                            ));
+                            self.local_ranges[mapped as usize] = None;
+                            self.local_delay_func[mapped as usize] = None;
+                            self.local_add_origin[mapped as usize] = None;
+                            if (mapped as usize) < self.flow_raw.len() {
+                                self.flow_raw[mapped as usize] = None;
+                            }
+                            if (mapped as usize) < self.flow_rng.len() {
+                                self.flow_rng[mapped as usize] = None;
+                            }
                         }
                     }
-                    if let Some(v) = self.emit_expr(&branch.body, in_tail) {
+                    let body_val = self.emit_expr(&branch.body, in_tail);
+                    for (mapped, range, delay, add_origin, raw, rng) in
+                        saved_facts.into_iter().rev()
+                    {
+                        self.local_ranges[mapped as usize] = range;
+                        self.local_delay_func[mapped as usize] = delay;
+                        self.local_add_origin[mapped as usize] = add_origin;
+                        if (mapped as usize) < self.flow_raw.len() {
+                            self.flow_raw[mapped as usize] = raw;
+                        }
+                        if (mapped as usize) < self.flow_rng.len() {
+                            self.flow_rng[mapped as usize] = rng;
+                        }
+                    }
+                    if let Some(v) = body_val {
                         self.flush_steps();
                         if let Some(mb) = merge_blk {
                             self.b.ins().jump(mb, &[BlockArg::Value(v)]);
@@ -3604,6 +5127,8 @@ impl<'a> FnCompiler<'a> {
                         }
                     }
 
+                    // The body and fallback arms are mutually exclusive.
+                    self.restore_flow(&flow_snap);
                     self.b.switch_to_block(fallback_blk);
                     self.b.seal_block(fallback_blk);
                     if let Some(fb) = &branch.fallback {
@@ -3613,7 +5138,9 @@ impl<'a> FnCompiler<'a> {
                     } else {
                         self.emit_type_error(4);
                     }
+                    self.restore_flow(&flow_snap);
                 }
+                self.restore_flow(&flow_snap);
 
                 if let (Some(mb), true) = (merge_blk, any_merged) {
                     self.b.switch_to_block(mb);
@@ -3636,6 +5163,7 @@ impl<'a> FnCompiler<'a> {
                 for (idx, av) in arg_vals.into_iter().enumerate() {
                     self.b.ins().store(flags, av, fields_ptr, (idx * 8) as i32);
                 }
+                let case_target_compiled = self.is_compiled(*func_id);
                 self.emit_call_func(
                     *func_id,
                     self.closure_sig_ref,
@@ -3643,7 +5171,7 @@ impl<'a> FnCompiler<'a> {
                     None,
                     &[self.ctx_val, env_ptr, fields_ptr],
                     in_tail,
-                    false,
+                    case_target_compiled,
                 )
             }
             IrExpr::LoopContinue { args, steps } => {
@@ -3733,6 +5261,8 @@ impl<'a> FnCompiler<'a> {
                 call_args.push(self.ctx_val);
                 call_args.push(env_ptr);
                 call_args.extend(arg_vals);
+                let loop_compiled =
+                    *func_id == self.current_func_id || self.is_compiled(*func_id);
                 self.emit_call_func(
                     *func_id,
                     sig_ref,
@@ -3740,9 +5270,126 @@ impl<'a> FnCompiler<'a> {
                     Some(arity),
                     &call_args,
                     in_tail,
-                    *func_id == self.current_func_id,
+                    loop_compiled,
                 )
             }
+        }
+    }
+
+    /// Inline a single-use `Case.direct` target body into its branch fast path.
+    ///
+    /// Replaces the env-alloc + indirect call with the target body emitted
+    /// straight-line: field values load into fresh caller locals, captures
+    /// resolve directly to caller slots (no `Env` array is built), and budget
+    /// accounting is unchanged (the `2 * arity` step charge + flush still run
+    /// before the body, which keeps its own internal charges).
+    ///
+    /// The body always emits in non-tail position: a `CaseTarget` body may
+    /// end in a `Tail`-convention `return_call` whose signature need not match
+    /// the caller's (`Loop`/`Entry`/`Delay`), and call-then-return is
+    /// semantically identical to the tail call it replaces.
+    ///
+    /// Returns `None` when the target is missing, too large, or a
+    /// depth/growth cap is hit — the caller keeps the existing checked
+    /// indirect call (fail-closed). Otherwise returns whether a value reached
+    /// the outer merge block (`false` when the body diverged or the outer
+    /// position is tail).
+    fn try_inline_direct(
+        &mut self,
+        direct: &DirectCaseTarget,
+        obj_ptr: cranelift_codegen::ir::Value,
+        in_tail: bool,
+        outer_merge: Option<cranelift_codegen::ir::Block>,
+    ) -> Option<bool> {
+        if self.inline_module.is_none() || self.inline_stack.len() >= MAX_INLINE_DEPTH {
+            return None;
+        }
+        // Scope the module borrow: the body is cloned so emission below can
+        // freely reborrow `self`.
+        let (body, num_locals, arity) = {
+            let module = self.inline_module.unwrap();
+            let target = direct_target(module, direct.func_id)?;
+            let ScanOutcome::Inline { nodes } = inline_eligible(target) else {
+                return None;
+            };
+            if self.inlined_nodes + nodes > MAX_INLINE_GROWTH {
+                return None;
+            }
+            if direct.captures.len() != target.env_len as usize
+                || (target.num_locals as usize) < direct.arity
+            {
+                return None;
+            }
+            self.inlined_nodes += nodes;
+            (target.body.clone(), target.num_locals, direct.arity)
+        };
+        // Pre-resolve captures through any active outer frame so the new
+        // frame's `env_map` always names bottom-scope (real caller) slots.
+        let (outer_local_map, outer_env_map) = match self.inline_stack.last() {
+            Some(f) => (Some(f.local_map.as_slice()), Some(f.env_map.as_slice())),
+            None => (None, None),
+        };
+        let env_map: Vec<VarRef> = direct
+            .captures
+            .iter()
+            .map(|c| resolve_capture(*c, outer_local_map, outer_env_map))
+            .collect();
+        // Caller-proven facts for the callee's `Env` slots, taken at the
+        // call site (emission scope, before frame push).
+        let env_ranges: Vec<Option<IntRange>> = direct
+            .captures
+            .iter()
+            .map(|c| self.range_of_varref(*c))
+            .collect();
+        // Fresh bottom-scope locals for every callee local. Field params
+        // (`0..arity`) are defined by the caller below; the rest start with
+        // no range fact, so no caller proof can leak into the callee.
+        let base = self.locals.len();
+        for _ in 0..num_locals {
+            self.locals.push(self.b.declare_var(types::I64));
+            self.local_ranges.push(None);
+            self.local_delay_func.push(None);
+            self.local_add_origin.push(None);
+        }
+        let local_map: Vec<LocalId> = (0..num_locals).map(|j| (base + j as usize) as LocalId).collect();
+        self.add_steps(2 * arity as i64);
+        self.flush_steps();
+        let fields_ptr = self
+            .b
+            .ins()
+            .iadd_imm(obj_ptr, CONSTR_HEADER_SIZE as i64);
+        let flags = MemFlags::trusted();
+        for j in 0..arity {
+            let fv = self
+                .b
+                .ins()
+                .load(types::I64, flags, fields_ptr, (j * 8) as i32);
+            self.b.def_var(self.locals[local_map[j] as usize], fv);
+        }
+        self.inline_stack.push(InlineFrame {
+            local_map,
+            env_map,
+            env_ranges,
+        });
+        let body_val = self.emit_expr(&body, false);
+        self.inline_stack.pop();
+        let Some(v) = body_val else {
+            // Body diverged (returned inside or trapped): nothing to merge.
+            return Some(false);
+        };
+        self.flush_steps();
+        // Parity with the outlined call path, which rejects a `VAL_ERR`
+        // result before merging.
+        self.emit_err_check(v);
+        if in_tail {
+            self.b.ins().return_(&[v]);
+            Some(false)
+        } else if let Some(mb) = outer_merge {
+            self.b.ins().jump(mb, &[BlockArg::Value(v)]);
+            Some(true)
+        } else {
+            self.b.ins().return_(&[v]);
+            Some(false)
         }
     }
 
@@ -4099,17 +5746,21 @@ impl<'a> FnCompiler<'a> {
                 self.b.seal_block(merge_blk);
                 self.b.block_params(merge_blk)[0]
             }
-            Builtin::QuotientInteger | Builtin::RemainderInteger => {
+            Builtin::QuotientInteger
+            | Builtin::RemainderInteger
+            | Builtin::DivideInteger
+            | Builtin::ModInteger => {
                 let a = args[0];
                 let b = args[1];
                 let ab_or = self.b.ins().bor(a, b);
                 let both_fix = self.b.ins().band_imm(ab_or, 1);
                 let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
-                // Trunc division/remainder are exact for every nonzero
-                // fixnum divisor (matching the boxed path value-for-value).
-                // Only division by zero and the MIN_FIXNUM/-1 pair (whose
-                // quotient 2^62 is not a fixnum) stay on the slow path; the
-                // old `b > 0` restriction sent all negative divisors there.
+                // Trunc and floor division/remainder are exact for every
+                // nonzero fixnum divisor (matching the boxed path
+                // value-for-value). Only division by zero and the
+                // MIN_FIXNUM/-1 pair (whose quotient 2^62 is not a fixnum)
+                // stay on the slow path; the old `b > 0` restriction sent
+                // all negative divisors there.
                 let b_nz = self.b.ins().icmp_imm(IntCC::NotEqual, b, 0);
                 // Tagged MIN_FIXNUM is i64::MIN; tagged -1 is -2.
                 let a_min = self.b.ins().icmp_imm(IntCC::Equal, a, i64::MIN);
@@ -4131,10 +5782,32 @@ impl<'a> FnCompiler<'a> {
                 self.b.seal_block(fast_blk);
                 let a_raw = self.b.ins().sshr_imm(a, 1);
                 let b_raw = self.b.ins().sshr_imm(b, 1);
+                // Floor adjustment (Haskell `div`/`mod`): when the trunc
+                // remainder is nonzero and the operands disagree in sign,
+                // the quotient is one too high and the remainder takes the
+                // dividend's sign instead of the divisor's.
+                let floor_adj = |builder: &mut FunctionBuilder<'a>, q_or_r: cranelift_codegen::ir::Value| {
+                    let r_nz = builder.ins().icmp_imm(IntCC::NotEqual, q_or_r, 0);
+                    let xor = builder.ins().bxor(a_raw, b_raw);
+                    let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, xor, 0);
+                    builder.ins().band(r_nz, neg)
+                };
                 let raw_res = match b_kind {
                     Builtin::QuotientInteger => self.b.ins().sdiv(a_raw, b_raw),
                     Builtin::RemainderInteger => self.b.ins().srem(a_raw, b_raw),
-                    _ => unreachable!(),
+                    Builtin::DivideInteger => {
+                        let q = self.b.ins().sdiv(a_raw, b_raw);
+                        let r = self.b.ins().srem(a_raw, b_raw);
+                        let adj = floor_adj(&mut self.b, r);
+                        let adj64 = self.b.ins().uextend(types::I64, adj);
+                        self.b.ins().isub(q, adj64)
+                    }
+                    _ => {
+                        let r = self.b.ins().srem(a_raw, b_raw);
+                        let adj = floor_adj(&mut self.b, r);
+                        let rb_plus_r = self.b.ins().iadd(r, b_raw);
+                        self.b.ins().select(adj, rb_plus_r, r)
+                    }
                 };
                 let encoded = self.b.ins().ishl_imm(raw_res, 1);
                 self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
@@ -4878,15 +6551,16 @@ impl<'a> FnCompiler<'a> {
                     Builtin::MemLoadI32 | Builtin::MemLoadU32 => 4,
                     _ => 8,
                 };
-                let trusted = MemFlags::trusted();
+                // Hoisted base/len plus a single unsigned compare against the
+                // saturating limit (exact for every mem_len and raw).
                 let raw = self.b.ins().sshr_imm(a, 1);
-                let mem_len = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_LEN);
-                let raw_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
-                let end = self.b.ins().iadd_imm(raw, width);
-                let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, mem_len);
-                let ok1 = self.b.ins().band(raw_nn, in_bounds);
+                let limit = self.mem_limit_for(width);
+                let in_bounds = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, raw, limit);
                 let is_fix = { let m = self.b.ins().band_imm(a, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
-                let fast_ok = self.b.ins().band(is_fix, ok1);
+                let fast_ok = self.b.ins().band(is_fix, in_bounds);
                 let fast_blk = self.b.create_block();
                 let ok_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
@@ -4896,7 +6570,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
                 self.b.switch_to_block(fast_blk);
                 self.b.seal_block(fast_blk);
-                let base = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_BASE);
+                let base = self.mem_base;
                 let addr = self.b.ins().iadd(base, raw);
                 let flags = MemFlags::new();
                 let encoded = match b_kind {
@@ -4976,16 +6650,17 @@ impl<'a> FnCompiler<'a> {
                     Builtin::MemStore32 => 4,
                     _ => 8,
                 };
-                let trusted = MemFlags::trusted();
+                // Hoisted base/len plus a single unsigned compare against the
+                // saturating limit (exact for every mem_len and raw).
                 let or_ab = self.b.ins().bor(a, b);
                 let is_fix = { let m = self.b.ins().band_imm(or_ab, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
                 let raw = self.b.ins().sshr_imm(a, 1);
-                let mem_len = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_LEN);
-                let raw_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
-                let end = self.b.ins().iadd_imm(raw, width);
-                let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, mem_len);
-                let ok1 = self.b.ins().band(raw_nn, in_bounds);
-                let fast_ok = self.b.ins().band(is_fix, ok1);
+                let limit = self.mem_limit_for(width);
+                let in_bounds = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, raw, limit);
+                let fast_ok = self.b.ins().band(is_fix, in_bounds);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
                 self.b.set_cold_block(slow_blk);
@@ -4994,7 +6669,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
                 self.b.switch_to_block(fast_blk);
                 self.b.seal_block(fast_blk);
-                let base = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_BASE);
+                let base = self.mem_base;
                 let addr = self.b.ins().iadd(base, raw);
                 let raw_val = self.b.ins().sshr_imm(b, 1);
                 let flags = MemFlags::new();
@@ -5028,6 +6703,47 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(merge_blk);
                 self.b.seal_block(merge_blk);
                 self.b.block_params(merge_blk)[0]
+            }
+            Builtin::MemSet | Builtin::MemCopy | Builtin::MemMove => {
+                let (a, b, c) = (args[0], args[1], args[2]);
+                // All-fixnum operands skip the generic dispatch: one inline
+                // tag check, then a direct C-ABI helper that validates
+                // ranges and runs the single memory operation. Anything else
+                // (or any failure inside the helper) takes the exact boxed
+                // path, so traps and errors match bit-for-bit.
+                let ab_or = self.b.ins().bor(a, b);
+                let abc_or = self.b.ins().bor(ab_or, c);
+                let all_fix = self.b.ins().band_imm(abc_or, 1);
+                let fast_ok = self.b.ins().icmp_imm(IntCC::Equal, all_fix, 0);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let helper = match b_kind {
+                    Builtin::MemSet => RtHelper::MemSetFast,
+                    Builtin::MemCopy => RtHelper::MemCopyFast,
+                    _ => RtHelper::MemMoveFast,
+                };
+                let fref = self.rt_ref(helper, 4, true);
+                let call = self.b.ins().call(fref, &[self.ctx_val, a, b, c]);
+                let fast_res = self.b.inst_results(call)[0];
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(fast_res)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin3, 5, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b, c]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                let res = self.b.block_params(merge_blk)[0];
+                self.emit_err_check(res);
+                res
             }
             _ => {
                 let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
@@ -5078,5 +6794,1109 @@ impl<'a> FnCompiler<'a> {
                 res
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OutputValue;
+    use crate::flat_ast::FlatAst;
+    use crate::ir::lower_program;
+    use crate::parser::parse_program;
+
+    fn budgeted_agreement(src: &str, expected: OutputValue) {
+        let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let (base_val, base_spent) = {
+            let r = jit
+                .compile_baseline(FlatAst::from_program(&prog), cfg)
+                .expect("baseline compile")
+                .execute(ExBudget::unlimited());
+            (
+                r.value.unwrap_or_else(|e| panic!("baseline eval {src}: {e}")),
+                r.budget_spent,
+            )
+        };
+        let ir = lower_program(&prog).expect("lower");
+        for lazy in [false, true] {
+            let (t2_val, t2_spent) = if lazy {
+                let r = jit
+                    .compile_lazy(ir.clone(), cfg)
+                    .expect("lazy compile")
+                    .execute(ExBudget::unlimited());
+                (
+                    r.value.unwrap_or_else(|e| panic!("lazy eval {src}: {e}")),
+                    r.budget_spent,
+                )
+            } else {
+                let r = jit
+                    .compile(&ir, cfg)
+                    .expect("tier2 compile")
+                    .execute(ExBudget::unlimited());
+                (
+                    r.value.unwrap_or_else(|e| panic!("tier2 eval {src}: {e}")),
+                    r.budget_spent,
+                )
+            };
+            let tag = if lazy { "lazy" } else { "tier2" };
+            assert_eq!(t2_val, expected, "{tag} value for {src}");
+            assert_eq!(t2_spent, base_spent, "{tag} budget parity for {src}");
+        }
+        assert_eq!(base_val, expected, "baseline value for {src}");
+    }
+
+    fn int_out(v: i128) -> OutputValue {
+        OutputValue::Constant(Constant::Integer(num_bigint::BigInt::from(v)))
+    }
+
+    /// Single tail `Force` of a `Let`-bound delay: value and exact budget
+    /// must match the heap path bit-for-bit.
+    #[test]
+    fn delay_join_single_tail_force_parity() {
+        budgeted_agreement(
+            "(program 1.1.0 [[(lam a (lam b (force a))) (delay (con integer 7))] (delay (con integer 9))])",
+            int_out(7),
+        );
+    }
+
+    /// One continuation forced at the end of both `if` branches shares a
+    /// single join block (the `uplcc` `ifcont` pattern). The source uses
+    /// the forced-`ifThenElse`-over-delays shape so the lowerer fuses it
+    /// to a real `IfThenElse` with tail forces.
+    #[test]
+    fn delay_join_shared_branch_forces_parity() {
+        for cond in ["(con bool True)", "(con bool False)"] {
+            let src = format!(
+                "(program 1.1.0 [[(lam a (lam b (force [[[(force (builtin ifThenElse)) {cond}] (delay (force a))] (delay (force a))]))) (delay (con integer 7))] (delay (con integer 9))])"
+            );
+            budgeted_agreement(&src, int_out(7));
+        }
+    }
+
+    /// A dominating `MemLoadI32(x)` before `Let d = MakeDelay(..)` proves
+    /// `x` for the shared join-block body `MemLoadI32(x + 4)`, reached by
+    /// tail `Force(d)` from both `if` branches: exact value + budgeted
+    /// parity for a valid address, an out-of-bounds second load only, and
+    /// a trapping BigInt first address.
+    #[test]
+    fn delay_join_preserves_pre_body_flow_parity() {
+        let store = "[[(builtin memStore32) (con integer 516)] (con integer 222)]";
+        let delay_body =
+            "[(builtin memLoadI32) [[(builtin addInteger) x] (con integer 4)]]";
+        let force_if = "(force [[[(force (builtin ifThenElse)) c] \
+            (delay (force d))] (delay (force d))])";
+        let make_src = |x_val: &str, cond: &str| {
+            let body = format!(
+                "[(lam _ [(lam c [(lam d {force_if}) (delay {delay_body})]) \
+                 (con bool {cond})]) [(builtin memLoadI32) x]]"
+            );
+            let full = format!("[(lam x {body}) (con integer {x_val})]");
+            format!("(program 1.1.0 [(lam _ {full}) {store}])")
+        };
+        // Valid: x = 512 loads, then the join body loads x + 4 == 222 from
+        // either branch.
+        for cond in ["True", "False"] {
+            budgeted_agreement(&make_src("512", cond), int_out(222));
+        }
+        // OOB on the second load only: x = 33554428 is the last valid
+        // `MemLoadI32` address; x + 4 == 33554432 is one past the 32 MiB
+        // memory and traps inside the join body.
+        for cond in ["True", "False"] {
+            trap_parity(&make_src("33554428", cond));
+        }
+        // BigInt address: the dominating first load already traps.
+        trap_parity(&make_src("1180591620717411303424", "True"));
+    }
+
+    /// A delay used as a function (non-tail `Force`) escapes and keeps the
+    /// heap object: same value and budget as the reference engine.
+    #[test]
+    fn delay_escape_to_apply_parity() {
+        budgeted_agreement(
+            "(program 1.1.0 [[(lam a (lam b [(force a) (con integer 1)])) (delay (lam x x))] (delay (con integer 9))])",
+            int_out(1),
+        );
+    }
+
+    /// `I32Add(x, 0)` identity plus proven `MemLoadI32`: last-byte store /
+    /// load round-trips through the branchless fast path.
+    #[test]
+    fn mem_last_byte_and_i32add_identity_parity() {
+        // mem[64] = 0x12345678; i32Add(load32(64), 0) == 0x12345678.
+        let store = "[(builtin memStore32) (con integer 64) (con integer 305419896)]";
+        let load = "[(builtin i32Add) [(builtin memLoadI32) (con integer 64)] (con integer 0)]";
+        let src = format!("(program 1.1.0 [(lam _ {load}) {store}])");
+        budgeted_agreement(&src, int_out(0x12345678));
+    }
+
+    /// Out-of-bounds by one byte traps identically on the proven path.
+    #[test]
+    fn mem_oob_by_one_traps_parity() {
+        let prog = parse_program(
+            "(program 1.1.0 [(builtin memLoadU8) (con integer 33554432)])",
+        )
+        .expect("parse");
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        // Default 32 MiB linear memory: last valid byte is 33554431.
+        let base_trapped = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited())
+            .value
+            .is_err();
+        let ir = lower_program(&prog).expect("lower");
+        let t2_trapped = jit
+            .compile(&ir, cfg)
+            .expect("tier2 compile")
+            .execute(ExBudget::unlimited())
+            .value
+            .is_err();
+        assert!(base_trapped, "baseline must trap OOB+1");
+        assert!(t2_trapped, "tier2 must trap OOB+1");
+    }
+
+    /// `EqualsInteger(IfThenElse(c, 1, 0), 0)` fuses to `!c` with exact
+    /// budget parity. The inner `if` needs a proven comparison condition
+    /// (so the fused predicate exists) and delay branches (so the lowerer
+    /// builds a real `IfThenElse`).
+    #[test]
+    fn if01_equals_fusion_parity() {
+        for (cmp, expected) in [
+            ("[[(builtin equalsInteger) (con integer 3)] (con integer 3)]", 20),
+            ("[[(builtin equalsInteger) (con integer 3)] (con integer 4)]", 10),
+        ] {
+            let fused = format!(
+                "(force [[[(force (builtin ifThenElse)) {cmp}] (delay (con integer 1))] (delay (con integer 0))])"
+            );
+            let inner =
+                format!("[[(builtin equalsInteger) {fused}] (con integer 0)]");
+            let src = format!(
+                "(program 1.1.0 (force [[[(force (builtin ifThenElse)) {inner}] (delay (con integer 10))] (delay (con integer 20))]))"
+            );
+            budgeted_agreement(&src, int_out(expected));
+        }
+    }
+
+    /// `EqualsInteger(IfThenElse(c, 1, 0), k)` fusion with ASYMMETRIC
+    /// wrapper steps around the inner branches (`force (delay ...)`
+    /// cancellation on one side only): only the taken branch's wrappers
+    /// may be charged, so both outcomes must match the baseline
+    /// bit-for-bit.
+    #[test]
+    fn if01_asymmetric_fusion_parity() {
+        for (cmp, expected) in [
+            ("[[(builtin equalsInteger) (con integer 3)] (con integer 3)]", 20),
+            ("[[(builtin equalsInteger) (con integer 3)] (con integer 4)]", 10),
+        ] {
+            let fused = format!(
+                "(force [[[(force (builtin ifThenElse)) {cmp}] (delay (force (delay (con integer 1))))] (delay (con integer 0))])"
+            );
+            let inner =
+                format!("[[(builtin equalsInteger) {fused}] (con integer 0)]");
+            let src = format!(
+                "(program 1.1.0 (force [[[(force (builtin ifThenElse)) {inner}] (delay (con integer 10))] (delay (con integer 20))]))"
+            );
+            budgeted_agreement(&src, int_out(expected));
+        }
+    }
+
+    /// Budgeted *and* unbudgeted agreement between the reference engine and
+    /// both Tier-2 paths (lazy + eager).
+    fn full_agreement(src: &str, expected: OutputValue) {
+        budgeted_agreement(src, expected.clone());
+        let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
+        for track in [false] {
+            let cfg = JitConfig {
+                track_budget: track,
+                capture_clif: false,
+                opt_level: OptLevel::Speed,
+            };
+            let jit = JitEngine::new().expect("jit engine");
+            let base_val = jit
+                .compile_baseline(FlatAst::from_program(&prog), cfg)
+                .expect("baseline compile")
+                .execute(ExBudget::unlimited())
+                .value
+                .unwrap_or_else(|e| panic!("baseline eval {src}: {e}"));
+            assert_eq!(base_val, expected, "unbudgeted baseline value for {src}");
+            let ir = lower_program(&prog).expect("lower");
+            for lazy in [false, true] {
+                let t2_val = if lazy {
+                    jit.compile_lazy(ir.clone(), cfg)
+                        .expect("lazy compile")
+                        .execute(ExBudget::unlimited())
+                        .value
+                        .unwrap_or_else(|e| panic!("lazy eval {src}: {e}"))
+                } else {
+                    jit.compile(&ir, cfg)
+                        .expect("tier2 compile")
+                        .execute(ExBudget::unlimited())
+                        .value
+                        .unwrap_or_else(|e| panic!("tier2 eval {src}: {e}"))
+                };
+                let tag = if lazy { "lazy" } else { "tier2" };
+                assert_eq!(t2_val, expected, "{tag} unbudgeted value for {src}");
+            }
+        }
+    }
+
+    /// `DivideInteger` / `ModInteger` floor semantics on the inline fixnum
+    /// fast path: all four sign combinations plus exact multiples.
+    #[test]
+    fn divide_mod_floor_sign_parity() {
+        // (builtin, a, b, expected)
+        for (op, a, b, expected) in [
+            ("divideInteger", 7, 3, 2),
+            ("divideInteger", -7, 3, -3),
+            ("divideInteger", 7, -3, -3),
+            ("divideInteger", -7, -3, 2),
+            ("divideInteger", 9, 3, 3),
+            ("divideInteger", -9, 3, -3),
+            ("divideInteger", 0, 5, 0),
+            ("divideInteger", 0, -5, 0),
+            ("modInteger", 7, 3, 1),
+            ("modInteger", -7, 3, 2),
+            ("modInteger", 7, -3, -2),
+            ("modInteger", -7, -3, -1),
+            ("modInteger", 9, 3, 0),
+            ("modInteger", -9, -3, 0),
+            ("quotientInteger", 7, 3, 2),
+            ("quotientInteger", -7, 3, -2),
+            ("quotientInteger", 7, -3, -2),
+            ("quotientInteger", -7, -3, 2),
+            ("remainderInteger", 7, 3, 1),
+            ("remainderInteger", -7, 3, -1),
+            ("remainderInteger", 7, -3, 1),
+            ("remainderInteger", -7, -3, -1),
+        ] {
+            let src = format!(
+                "(program 1.1.0 [[(builtin {op}) (con integer {a})] (con integer {b})])"
+            );
+            full_agreement(&src, int_out(expected));
+        }
+    }
+
+    /// `MIN_FIXNUM / -1` overflows fixnums (slow BigInt path): the quotient
+    /// is exactly `2^62`. Division by zero traps identically everywhere.
+    #[test]
+    fn divide_edge_parity() {
+        let min = -(1i128 << 62);
+        let src = format!(
+            "(program 1.1.0 [[(builtin divideInteger) (con integer {min})] (con integer -1)])"
+        );
+        full_agreement(&src, int_out(1i128 << 62));
+        let src = format!(
+            "(program 1.1.0 [[(builtin quotientInteger) (con integer {min})] (con integer -1)])"
+        );
+        full_agreement(&src, int_out(1i128 << 62));
+        for op in ["divideInteger", "modInteger", "quotientInteger", "remainderInteger"] {
+            let prog = parse_program(&format!(
+                "(program 1.1.0 [[(builtin {op}) (con integer 7)] (con integer 0)])"
+            ))
+            .expect("parse");
+            let cfg = JitConfig {
+                track_budget: true,
+                capture_clif: false,
+                opt_level: OptLevel::Speed,
+            };
+            let jit = JitEngine::new().expect("jit engine");
+            let base_trapped = jit
+                .compile_baseline(FlatAst::from_program(&prog), cfg)
+                .expect("baseline compile")
+                .execute(ExBudget::unlimited())
+                .value
+                .is_err();
+            assert!(base_trapped, "baseline must trap {op} by zero");
+            let ir = lower_program(&prog).expect("lower");
+            for lazy in [false, true] {
+                let t2_trapped = if lazy {
+                    jit.compile_lazy(ir.clone(), cfg)
+                        .expect("lazy compile")
+                        .execute(ExBudget::unlimited())
+                        .value
+                        .is_err()
+                } else {
+                    jit.compile(&ir, cfg)
+                        .expect("tier2 compile")
+                        .execute(ExBudget::unlimited())
+                        .value
+                        .is_err()
+                };
+                assert!(t2_trapped, "tier2 must trap {op} by zero (lazy={lazy})");
+            }
+        }
+    }
+
+    /// `MemSet` / `MemCopy` / `MemMove` fast helpers: round-trips, overlap,
+    /// out-of-bounds traps, and BigInt-operand slow-path parity.
+    #[test]
+    fn mem_set_copy_move_parity() {
+        // memSet(100, 0xAB, 4) then load back each byte; sum == 4 * 0xAB.
+        let set = "[[[(builtin memSet) (con integer 100)] (con integer 171)] (con integer 4)]";
+        let mut sum = "(con integer 0)".to_string();
+        for i in 0..4 {
+            sum = format!(
+                "[[(builtin addInteger) [(builtin memLoadU8) (con integer {})]] {sum}]",
+                100 + i
+            );
+        }
+        full_agreement(
+            &format!("(program 1.1.0 [(lam _ {sum}) {set}])"),
+            int_out(4 * 171),
+        );
+        // Overlapping memMove: bytes 200..203 = 10,20,30,40 then move
+        // 200->202 (len 4). Result at 202..206 is 10,20,30,40 (memmove
+        // semantics): single-expression chain via nested lams.
+        let src = "(program 1.1.0 [(lam _ [(lam _ [(lam _ [(lam _ [(lam _ S4) M]) S3]) S2]) S1]) S0])"
+            .replace("S0", "[[(builtin memStore8) (con integer 200)] (con integer 10)]")
+            .replace("S1", "[[(builtin memStore8) (con integer 201)] (con integer 20)]")
+            .replace("S2", "[[(builtin memStore8) (con integer 202)] (con integer 30)]")
+            .replace("S3", "[[(builtin memStore8) (con integer 203)] (con integer 40)]")
+            .replace(
+                "M",
+                "[[[(builtin memMove) (con integer 202)] (con integer 200)] (con integer 4)]",
+            )
+            .replace(
+                "S4",
+                "[[(builtin addInteger) [(builtin memLoadU8) (con integer 202)]] [[(builtin addInteger) [(builtin memLoadU8) (con integer 203)]] [[(builtin addInteger) [(builtin memLoadU8) (con integer 204)]] [(builtin memLoadU8) (con integer 205)]]]]",
+            );
+        full_agreement(&src, int_out(10 + 20 + 30 + 40));
+        // memCopy happy path.
+        let src = "(program 1.1.0 [(lam _ [(lam _ [(builtin memLoadU8) (con integer 302)]) C]) S])"
+            .replace(
+                "S",
+                "[[(builtin memStore8) (con integer 300)] (con integer 77)]",
+            )
+            .replace(
+                "C",
+                "[[[(builtin memCopy) (con integer 302)] (con integer 300)] (con integer 1)]",
+            );
+        full_agreement(&src, int_out(77));
+        // Out-of-bounds traps identically (set past the end, copy past end,
+        // negative address, huge BigInt operand on the slow path).
+        for src in [
+            "(program 1.1.0 [[[(builtin memSet) (con integer 33554432)] (con integer 1)] (con integer 1)])",
+            "(program 1.1.0 [[[(builtin memCopy) (con integer 33554431)] (con integer 0)] (con integer 2)])",
+            "(program 1.1.0 [[[(builtin memMove) (con integer 0)] (con integer -1)] (con integer 1)])",
+            "(program 1.1.0 [[[(builtin memSet) (con integer 0)] (con integer 1180591620717411303424)] (con integer 1)])",
+        ] {
+            let prog = parse_program(src).expect("parse");
+            let cfg = JitConfig {
+                track_budget: true,
+                capture_clif: false,
+                opt_level: OptLevel::Speed,
+            };
+            let jit = JitEngine::new().expect("jit engine");
+            let base_trapped = jit
+                .compile_baseline(FlatAst::from_program(&prog), cfg)
+                .expect("baseline compile")
+                .execute(ExBudget::unlimited())
+                .value
+                .is_err();
+            assert!(base_trapped, "baseline must trap: {src}");
+            let ir = lower_program(&prog).expect("lower");
+            for lazy in [false, true] {
+                let t2_trapped = if lazy {
+                    jit.compile_lazy(ir.clone(), cfg)
+                        .expect("lazy compile")
+                        .execute(ExBudget::unlimited())
+                        .value
+                        .is_err()
+                } else {
+                    jit.compile(&ir, cfg)
+                        .expect("tier2 compile")
+                        .execute(ExBudget::unlimited())
+                        .value
+                        .is_err()
+                };
+                assert!(t2_trapped, "tier2 must trap (lazy={lazy}): {src}");
+            }
+        }
+    }
+
+    /// Flow-sensitive dominating fixnum refinement: a base pointer reused
+    /// across many constant-displacement loads/stores agrees bit-for-bit
+    /// (value and budget) in both modes.
+    #[test]
+    fn flow_mem_displacement_parity() {
+        // base = 512; store i at base+4i, then reload and sum (4 rounds).
+        let mut body = "(con integer 0)".to_string();
+        for i in 0..4 {
+            let a = 512 + 4 * i;
+            body = format!(
+                "[(lam _ {body}) [[(builtin memStore32) (con integer {a})] (con integer {})]]",
+                100 + i
+            );
+        }
+        let mut sum = "(con integer 0)".to_string();
+        for i in 0..4 {
+            let a = 512 + 4 * i;
+            sum = format!("[[(builtin addInteger) [(builtin memLoadI32) (con integer {a})]] {sum}]");
+        }
+        let src = format!("(program 1.1.0 [(lam _ {sum}) {body}])");
+        full_agreement(&src, int_out(100 + 101 + 102 + 103));
+    }
+
+    /// Z-combinator self-loop: `outer = lam self -> lam n -> if n == 0 then
+    /// 42 else [[self self] (n - 1)]`, applied to itself. The inner lambda
+    /// is the loop body (`Env(0)` is the wrapper) and the tail self-call
+    /// becomes a native backedge with exact budget parity, budgeted and
+    /// unbudgeted.
+    #[test]
+    fn zloop_self_call_parity() {
+        let countdown = "(lam self (lam n (force [[[(force (builtin ifThenElse)) [[(builtin equalsInteger) n] (con integer 0)]] (delay (con integer 42))] (delay [[self self] [[(builtin subtractInteger) n] (con integer 1)]])])))";
+        for start in [0, 1, 5] {
+            let src = format!("(program 1.1.0 [[{countdown} {countdown}] (con integer {start})])");
+            full_agreement(&src, int_out(42));
+        }
+    }
+
+    /// Z-loop guard mismatch: the same wrapper-shaped function applied to a
+    /// non-wrapper value takes the cold slow path with identical results.
+    /// Here `s` is the identity closure, so `[[s s] 99]` is just `99`.
+    #[test]
+    fn zloop_guard_mismatch_parity() {
+        let body = "(lam s (lam n [[s s] n]))";
+        let id = "(lam x x)";
+        let src =
+            format!("(program 1.1.0 [[[{body} {id}] (con integer 7)] (con integer 99)])");
+        // Inner call: s = id closure, n = 7 -> [[id id] 7] = 7 (slow path).
+        // Outer call: s = 7 (integer!), n = 99 -> [[7 7] 99] traps.
+        let prog = parse_program(&src).expect("parse");
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let base_trapped = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited())
+            .value
+            .is_err();
+        assert!(base_trapped, "baseline must trap applying an integer");
+        let ir = lower_program(&prog).expect("lower");
+        for lazy in [false, true] {
+            let t2_trapped = if lazy {
+                jit.compile_lazy(ir.clone(), cfg)
+                    .expect("lazy compile")
+                    .execute(ExBudget::unlimited())
+                    .value
+                    .is_err()
+            } else {
+                jit.compile(&ir, cfg)
+                    .expect("tier2 compile")
+                    .execute(ExBudget::unlimited())
+                    .value
+                    .is_err()
+            };
+            assert!(t2_trapped, "tier2 must trap too (lazy={lazy})");
+        }
+        // Slow-path success: s = id closure returns its argument untouched.
+        let src = format!("(program 1.1.0 [{body} {id}])");
+        let prog = parse_program(&src).expect("parse");
+        let base_val = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited())
+            .value
+            .expect("baseline value");
+        let t2_val = jit
+            .compile(&lower_program(&prog).expect("lower"), cfg)
+            .expect("tier2 compile")
+            .execute(ExBudget::unlimited())
+            .value
+            .expect("tier2 value");
+        assert_eq!(base_val, t2_val, "slow-path closure value parity");
+    }
+
+    /// Z-loop guard with a fixnum `Env(0)`: the entry guard branches on
+    /// the tag BEFORE dereferencing, so a tagged fixnum can never be used
+    /// as a heap pointer (no segfault) — the slow path applies the
+    /// integer and traps exactly like the baseline.
+    #[test]
+    fn zloop_guard_fixnum_env_parity() {
+        // Wrapper-shaped body applied to `(con integer 5)`: `Env(0)` is a
+        // fixnum, so the inner `[[5 5] 0]` must trap (never segfault).
+        let src =
+            "(program 1.1.0 [[(lam s (lam n [[s s] n])) (con integer 5)] (con integer 0)])";
+        let prog = parse_program(src).expect("parse");
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let base_trapped = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited())
+            .value
+            .is_err();
+        assert!(base_trapped, "baseline must trap applying an integer");
+        let ir = lower_program(&prog).expect("lower");
+        for lazy in [false, true] {
+            let t2_trapped = if lazy {
+                jit.compile_lazy(ir.clone(), cfg)
+                    .expect("lazy compile")
+                    .execute(ExBudget::unlimited())
+                    .value
+                    .is_err()
+            } else {
+                jit.compile(&ir, cfg)
+                    .expect("tier2 compile")
+                    .execute(ExBudget::unlimited())
+                    .value
+                    .is_err()
+            };
+            assert!(t2_trapped, "tier2 must trap too (lazy={lazy})");
+        }
+    }
+
+    /// Z-loop fallback evaluation order: on guard mismatch the inner
+    /// `Apply(Env(0), Env(0))` runs (and traps) BEFORE `next_arg` is
+    /// evaluated, exactly like standard UPLC call-by-value. A `trace`
+    /// inside `next_arg` must never fire when the inner apply traps.
+    #[test]
+    fn zloop_fallback_eval_order_parity() {
+        // `s` is an integer, so the inner `[[s s] ...]` traps; the
+        // `trace` in `next_arg` must never run on any engine.
+        let body = "(lam s (lam n [[s s] [[(builtin trace) (con string \"next\") n]]]))";
+        let src = format!("(program 1.1.0 [[{body} (con integer 7)] (con integer 0)])");
+        let prog = parse_program(&src).expect("parse");
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let base = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited());
+        assert!(base.value.is_err(), "baseline must trap applying an integer");
+        assert!(base.logs.is_empty(), "baseline must not run next_arg: {base:?}");
+        let ir = lower_program(&prog).expect("lower");
+        for lazy in [false, true] {
+            let t2 = if lazy {
+                jit.compile_lazy(ir.clone(), cfg)
+                    .expect("lazy compile")
+                    .execute(ExBudget::unlimited())
+            } else {
+                jit.compile(&ir, cfg)
+                    .expect("tier2 compile")
+                    .execute(ExBudget::unlimited())
+            };
+            let tag = if lazy { "lazy" } else { "tier2" };
+            assert!(t2.value.is_err(), "{tag} must trap too");
+            assert!(t2.logs.is_empty(), "{tag} must not run next_arg: {t2:?}");
+        }
+    }
+
+    /// Trap parity helper for the tests below: the baseline must trap, and
+    /// both Tier-2 paths (eager + lazy) must compile and trap with the same
+    /// budgeted spend and logs.
+    fn trap_parity(src: &str) {
+        let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let base = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited());
+        assert!(base.value.is_err(), "baseline must trap: {src}");
+        let ir = lower_program(&prog).expect("lower");
+        for lazy in [false, true] {
+            let t2 = if lazy {
+                jit.compile_lazy(ir.clone(), cfg)
+                    .unwrap_or_else(|e| panic!("lazy compile {src}: {e}"))
+                    .execute(ExBudget::unlimited())
+            } else {
+                jit.compile(&ir, cfg)
+                    .unwrap_or_else(|e| panic!("tier2 compile {src}: {e}"))
+                    .execute(ExBudget::unlimited())
+            };
+            let tag = if lazy { "lazy" } else { "tier2" };
+            assert!(t2.value.is_err(), "{tag} must trap: {src}");
+            assert_eq!(t2.budget_spent, base.budget_spent, "{tag} trap budget parity for {src}");
+            assert_eq!(t2.logs, base.logs, "{tag} trap logs parity for {src}");
+        }
+    }
+
+    /// Z-loop with a diverging `next` argument (`(error)`): the fast block
+    /// terminates in the error, but compilation must still succeed (the
+    /// already-referenced slow block must be emitted and sealed) and the
+    /// result must trap like the baseline.
+    #[test]
+    fn zloop_divergent_next_arg_parity() {
+        let body = "(lam s (lam n [[s s] (error)]))";
+        let src = format!("(program 1.1.0 [[{body} {body}] (con integer 0)])");
+        // Compile must not panic on the unsealed slow block; execution traps.
+        let prog = parse_program(&src).expect("parse");
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let base = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited());
+        assert!(base.value.is_err(), "baseline must trap on (error)");
+        let ir = lower_program(&prog).expect("lower");
+        for lazy in [false, true] {
+            let t2 = if lazy {
+                jit.compile_lazy(ir.clone(), cfg)
+                    .expect("lazy compile must succeed despite divergent next arg")
+                    .execute(ExBudget::unlimited())
+            } else {
+                jit.compile(&ir, cfg)
+                    .expect("tier2 compile must succeed despite divergent next arg")
+                    .execute(ExBudget::unlimited())
+            };
+            let tag = if lazy { "lazy" } else { "tier2" };
+            assert!(t2.value.is_err(), "{tag} must trap on (error)");
+            assert_eq!(t2.value, base.value, "{tag} trap kind parity for {src}");
+            assert_eq!(
+                t2.budget_spent, base.budget_spent,
+                "{tag} exact budgeted parity for {src}: tier2 {:?} vs baseline {:?}",
+                t2.budget_spent, base.budget_spent
+            );
+            assert!(t2.logs.is_empty(), "{tag} logs must be empty: {t2:?}");
+        }
+        // Astra's exact probe and the finite-budget boundary one step
+        // short of the (error) charge: exhaustion must beat ExplicitError
+        // identically to the baseline.
+        trap_parity(&src);
+        trap_parity("(program 1.1.0 [(lam w [[w w] (con integer 0)]) (lam s (lam n [[s s] (error)]))])");
+        tight_budget_trap_parity(&src);
+        tight_budget_trap_parity(
+            "(program 1.1.0 [(lam w [[w w] (con integer 0)]) (lam s (lam n [[s s] (error)]))])",
+        );
+    }
+
+    /// With a CPU budget exactly one step (`STEP_CPU`) short of the total
+    /// unlimited spend, execution must exhaust the budget at the final
+    /// `(error)` step: the baseline returns `OutOfBudget`, and both Tier-2
+    /// paths must return the identical error with identical spend.
+    fn tight_budget_trap_parity(src: &str) {
+        let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let base_full = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(ExBudget::unlimited());
+        assert!(base_full.value.is_err(), "baseline must trap unlimited: {src}");
+        let tight = ExBudget::new(
+            base_full.budget_spent.cpu - cost::STEP_CPU,
+            base_full.budget_spent.mem,
+        );
+        let base = jit
+            .compile_baseline(FlatAst::from_program(&prog), cfg)
+            .expect("baseline compile")
+            .execute(tight);
+        assert_eq!(
+            base.value,
+            Err(EvalError::OutOfBudget),
+            "baseline tight budget must exhaust before (error): {src} spent {:?}",
+            base.budget_spent
+        );
+        let ir = lower_program(&prog).expect("lower");
+        for lazy in [false, true] {
+            let t2 = if lazy {
+                jit.compile_lazy(ir.clone(), cfg)
+                    .unwrap_or_else(|e| panic!("lazy compile {src}: {e}"))
+                    .execute(tight)
+            } else {
+                jit.compile(&ir, cfg)
+                    .unwrap_or_else(|e| panic!("tier2 compile {src}: {e}"))
+                    .execute(tight)
+            };
+            let tag = if lazy { "lazy" } else { "tier2" };
+            assert_eq!(
+                t2.value, base.value,
+                "{tag} tight-budget trap kind parity for {src}"
+            );
+            assert_eq!(
+                t2.budget_spent, base.budget_spent,
+                "{tag} tight-budget spend parity for {src}"
+            );
+            assert_eq!(t2.logs, base.logs, "{tag} tight-budget logs parity for {src}");
+        }
+    }
+
+    /// Z-loop with `AddSteps` wrappers around the inner `[self self]`
+    /// (`force (delay ...)` cancellation): the wrapper steps must be
+    /// charged exactly once on BOTH the fast backedge path and the cold
+    /// guard-mismatch slow path, with exact budgeted parity.
+    #[test]
+    fn zloop_wrapped_addsteps_budget_parity() {
+        // Fast path: countdown through the native backedge.
+        let countdown = "(lam self (lam n (force [[[(force (builtin ifThenElse)) [[(builtin equalsInteger) n] (con integer 0)]] (delay (con integer 42))] (delay [(force (delay [self self])) [[(builtin subtractInteger) n] (con integer 1)]])])))";
+        for start in [0, 3] {
+            let src = format!("(program 1.1.0 [[{countdown} {countdown}] (con integer {start})])");
+            full_agreement(&src, int_out(42));
+        }
+        // Slow path (guard mismatch): `s` is the identity closure, so
+        // `[[s s] 99]` with the wrapped inner apply evaluates to 99.
+        let body = "(lam s (lam n [(force (delay [s s])) n]))";
+        let id = "(lam x x)";
+        let src = format!("(program 1.1.0 [[{body} {id}] (con integer 99)])");
+        full_agreement(&src, int_out(99));
+    }
+
+    /// Nested `IfThenElse(EqualsInteger(IfThenElse(...), 1), ...)` fusion
+    /// must evaluate the innermost condition exactly once: a `trace` in it
+    /// fires once, and value + budget match the baseline.
+    #[test]
+    fn if01_nested_single_eval_parity() {
+        for (x_val, expected) in [(3, 10), (2, 20)] {
+            let x = format!(
+                "[[(builtin i32Add) [[(force (builtin trace)) (con string \"once\") (con integer {x_val})]] (con integer 0)]]"
+            );
+            let cmp1 = format!("[[(builtin equalsInteger) {x}] (con integer 3)]");
+            let if01 = |cond: &str| {
+                format!(
+                    "(force [[[(force (builtin ifThenElse)) {cond}] (delay (con integer 1))] (delay (con integer 0))])"
+                )
+            };
+            let eq2 = format!("[[(builtin equalsInteger) {}] (con integer 1)]", if01(&cmp1));
+            let eq3 = format!("[[(builtin equalsInteger) {}] (con integer 1)]", if01(&eq2));
+            let outer = format!(
+                "(force [[[(force (builtin ifThenElse)) {eq3}] (delay (con integer 10))] (delay (con integer 20))])"
+            );
+            let src = format!("(program 1.1.0 {outer})");
+            budgeted_agreement(&src, int_out(expected));
+            // Exactly one trace firing per engine (eager + lazy + baseline).
+            let prog = parse_program(&src).expect("parse");
+            let cfg = JitConfig {
+                track_budget: true,
+                capture_clif: false,
+                opt_level: OptLevel::Speed,
+            };
+            let jit = JitEngine::new().expect("jit engine");
+            let base = jit
+                .compile_baseline(FlatAst::from_program(&prog), cfg)
+                .expect("baseline compile")
+                .execute(ExBudget::unlimited());
+            assert_eq!(base.logs, vec!["once".to_string()], "baseline trace count for {src}");
+            let ir = lower_program(&prog).expect("lower");
+            for lazy in [false, true] {
+                let t2 = if lazy {
+                    jit.compile_lazy(ir.clone(), cfg)
+                        .expect("lazy compile")
+                        .execute(ExBudget::unlimited())
+                } else {
+                    jit.compile(&ir, cfg)
+                        .expect("tier2 compile")
+                        .execute(ExBudget::unlimited())
+                };
+                let tag = if lazy { "lazy" } else { "tier2" };
+                assert_eq!(t2.value, Ok(int_out(expected)), "{tag} nested if01 value for {src}");
+                assert_eq!(t2.budget_spent, base.budget_spent, "{tag} nested if01 budget for {src}");
+                assert_eq!(t2.logs, vec!["once".to_string()], "{tag} trace must fire exactly once for {src}");
+            }
+        }
+    }
+
+    /// Flow learning through a `Let` add-origin: `p = x + 16` proven by a
+    /// successful `MemLoadI32(p)` must also prove `x`, so the displaced
+    /// `MemLoadI32(x + 20)` agrees exactly (value + budget) for valid,
+    /// out-of-bounds, and BigInt addresses.
+    #[test]
+    fn flow_let_add_origin_parity() {
+        let load = "[(lam p [[(builtin addInteger) [(builtin memLoadI32) p]] [(builtin memLoadI32) [[(builtin addInteger) x] (con integer 20)]]]) [[(builtin addInteger) x] (con integer 16)]]";
+        let store1 = "[[(builtin memStore32) (con integer 528)] (con integer 111)]";
+        let store2 = "[[(builtin memStore32) (con integer 532)] (con integer 222)]";
+        // Valid: x = 512, p = 528 (111), x + 20 = 532 (222).
+        let src = format!(
+            "(program 1.1.0 [(lam x [(lam _ [(lam _ {load}) {store2}]) {store1}]) (con integer 512)])"
+        );
+        full_agreement(&src, int_out(111 + 222));
+        // OOB: x = 33554412, p = 33554428 loads OK (last word), x + 20 =
+        // 33554432 is one past the 32 MiB memory and traps.
+        let src = format!(
+            "(program 1.1.0 [(lam x [(lam _ [(lam _ {load}) {store2}]) {store1}]) (con integer 33554412)])"
+        );
+        trap_parity(&src);
+        // BigInt address: x is far outside fixnum range; `p` traps.
+        let src = format!(
+            "(program 1.1.0 [(lam x [(lam _ [(lam _ {load}) {store2}]) {store1}]) (con integer 1180591620717411303424)])"
+        );
+        trap_parity(&src);
+    }
+
+    /// Direct `Apply(MakeClosure(...), arg)` fast path: 0 captures and
+    /// with captures, in tail and non-tail positions, plus a trapping
+    /// argument — all with exact value + budgeted parity.
+    #[test]
+    fn direct_apply_make_closure_parity() {
+
+        // 0 captures, tail position (program body is the apply).
+        full_agreement(
+            "(program 1.1.0 [(force (delay (lam y y))) (con integer 7)])",
+            int_out(7),
+        );
+        // 0 captures, non-tail position (apply feeds `addInteger`).
+        full_agreement(
+            "(program 1.1.0 [[(builtin addInteger) [(force (delay (lam y y))) (con integer 7)]] (con integer 1)])",
+            int_out(8),
+        );
+        // With captures, tail position: `(10 + 7)` inside the closure.
+        full_agreement(
+            "(program 1.1.0 [(lam a [(force (delay (lam y [[(builtin addInteger) a] y]))) (con integer 7)]) (con integer 10)])",
+            int_out(17),
+        );
+        // With captures, non-tail position.
+        full_agreement(
+            "(program 1.1.0 [(lam a [[(builtin addInteger) [(force (delay (lam y [[(builtin addInteger) a] y]))) (con integer 7)]] (con integer 1)]) (con integer 10)])",
+            int_out(18),
+        );
+        // Trapping argument, tail and non-tail: the `MakeClosure` charge
+        // must land before the argument evaluates on both paths.
+        trap_parity("(program 1.1.0 [(force (delay (lam y y))) (error)])");
+        trap_parity(
+            "(program 1.1.0 [[(builtin addInteger) [(force (delay (lam y y))) (error)]] (con integer 1)])",
+        );
+    }
+
+    /// `EqualsInteger(k, IfThenElse(c, 1, 0))` fusion must charge every
+    /// step that precedes `c` in UPLC left-to-right order (outer wrappers,
+    /// the left literal when it is first, and the `IfThenElse` wrappers)
+    /// *before* `c` evaluates, so a diverging `c` keeps exact budgeted
+    /// parity and a tight finite budget exhausts before the trap on both
+    /// operand orders.
+    #[test]
+    fn if01_divergent_cond_budget_parity() {
+        // Direct `(error)` operand: `c` is not raw-provable, fusion bails
+        // and the boxed/raw fallback must still charge identically.
+        let cmp_direct = "[[(builtin equalsInteger) (error)] (con integer 0)]".to_string();
+        // Proven-range operand that diverges during raw emission:
+        // `IfThenElse(EqualsInteger((error), 0), 1, 2)` has a proven
+        // 1..=2 range, so `c = EqualsInteger(that, 0)` is raw-provable and
+        // fusion is committed before `c` diverges.
+        let diverging = "(force [[[(force (builtin ifThenElse)) [[(builtin equalsInteger) (error)] (con integer 0)]] (delay (con integer 1))] (delay (con integer 2))])";
+        let cmp_proven = format!("[[(builtin equalsInteger) {diverging}] (con integer 0)]");
+        let if01 = |cmp: &str| {
+            format!(
+                "(force [[[(force (builtin ifThenElse)) {cmp}] (delay (con integer 1))] (delay (con integer 0))])"
+            )
+        };
+        for cmp in [&cmp_direct, &cmp_proven] {
+            for cond in [
+                // a == 1: `EqualsInteger(1, IfThenElse(c, 1, 0))`
+                format!("[[(builtin equalsInteger) (con integer 1)] {}]", if01(cmp)),
+                // a == 0: `EqualsInteger(IfThenElse(c, 1, 0), 1)`
+                format!("[[(builtin equalsInteger) {}] (con integer 1)]", if01(cmp)),
+                // Inverted compared constant variants.
+                format!("[[(builtin equalsInteger) (con integer 0)] {}]", if01(cmp)),
+                format!("[[(builtin equalsInteger) {}] (con integer 0)]", if01(cmp)),
+            ] {
+                let src = format!(
+                    "(program 1.1.0 (force [[[(force (builtin ifThenElse)) {cond}] (delay (con integer 10))] (delay (con integer 20))]))"
+                );
+                trap_parity(&src);
+                tight_budget_trap_parity(&src);
+            }
+        }
+    }
+
+    /// `InlineCase` inside an inlined body (`MakeDelay` join and
+    /// `Case.direct`) must bind its field locals through `map_local`:
+    /// callee local 0 receives the field value and caller local 0 (live
+    /// across the inlined body) is never clobbered.
+    #[test]
+    fn inline_case_inside_inlined_body_parity() {
+        use crate::ir::{InlineCaseBranch, IrCaseBranch};
+        let cfg = JitConfig {
+            track_budget: true,
+            capture_clif: false,
+            opt_level: OptLevel::Speed,
+        };
+        let jit = JitEngine::new().expect("jit engine");
+        let inline_case = |field: i64| IrExpr::InlineCase {
+            scrutinee: Box::new(IrExpr::Constr {
+                tag: 0,
+                fields: vec![IrExpr::Fixnum(field)],
+            }),
+            branches: vec![InlineCaseBranch {
+                field_locals: vec![0],
+                body: Box::new(IrExpr::Var(VarRef::Local(0))),
+                fallback: Some(Box::new(IrExpr::Error)),
+            }],
+        };
+        let func = |id, kind, env_len, num_locals, body| IrFunc {
+            id,
+            kind,
+            param: None,
+            env_len,
+            num_locals,
+            body,
+            readback: None,
+        };
+        let check = |ir: &IrModule, expected: i128, tag: &str| {
+            for lazy in [false, true] {
+                let t2 = if lazy {
+                    jit.compile_lazy(ir.clone(), cfg)
+                        .unwrap_or_else(|e| panic!("{tag} lazy compile: {e}"))
+                        .execute(ExBudget::unlimited())
+                } else {
+                    jit.compile(ir, cfg)
+                        .unwrap_or_else(|e| panic!("{tag} tier2 compile: {e}"))
+                        .execute(ExBudget::unlimited())
+                };
+                assert_eq!(t2.value, Ok(int_out(expected)), "{tag} lazy={lazy} value");
+            }
+        };
+
+        // Variant A: MakeDelay join body. Caller local 0 = 111 (captured
+        // as Env(0)); the delay body returns Env(0) + InlineCase field.
+        // Expected 111 + 222 = 333.
+        let delay_body = IrExpr::SaturatedBuiltin {
+            builtin: Builtin::AddInteger,
+            steps: 1,
+            args: vec![IrExpr::Var(VarRef::Env(0)), inline_case(222)],
+        };
+        let module_a = IrModule {
+            entry: 0,
+            constants: vec![],
+            functions: vec![
+                func(
+                    0,
+                    FuncKind::Entry,
+                    0,
+                    2,
+                    IrExpr::Let {
+                        local: 0,
+                        rhs: Box::new(IrExpr::Fixnum(111)),
+                        steps: 1,
+                        body: Box::new(IrExpr::Let {
+                            local: 1,
+                            rhs: Box::new(IrExpr::MakeDelay {
+                                func_id: 1,
+                                captures: vec![VarRef::Local(0)],
+                            }),
+                            steps: 1,
+                            body: Box::new(IrExpr::Force {
+                                expr: Box::new(IrExpr::Var(VarRef::Local(1))),
+                            }),
+                        }),
+                    },
+                ),
+                func(1, FuncKind::Delay, 1, 1, delay_body),
+            ],
+        };
+        check(&module_a, 333, "delay-join");
+
+        // Variant B: Case.direct inlined body. Caller local 0 = 111 is
+        // live across the case (read again after it); the case target
+        // returns Env(0) + InlineCase field (333), so the total is
+        // 111 + (111 + 333) = 555.
+        let case_body = IrExpr::SaturatedBuiltin {
+            builtin: Builtin::AddInteger,
+            steps: 1,
+            args: vec![IrExpr::Var(VarRef::Env(0)), inline_case(333)],
+        };
+        let module_b = IrModule {
+            entry: 0,
+            constants: vec![],
+            functions: vec![
+                func(
+                    0,
+                    FuncKind::Entry,
+                    0,
+                    1,
+                    IrExpr::Let {
+                        local: 0,
+                        rhs: Box::new(IrExpr::Fixnum(111)),
+                        steps: 1,
+                        body: Box::new(IrExpr::SaturatedBuiltin {
+                            builtin: Builtin::AddInteger,
+                            steps: 1,
+                            args: vec![
+                                IrExpr::Var(VarRef::Local(0)),
+                                IrExpr::Case {
+                                    scrutinee: Box::new(IrExpr::Constr {
+                                        tag: 0,
+                                        fields: vec![IrExpr::Fixnum(222)],
+                                    }),
+                                    branches: vec![IrCaseBranch {
+                                        direct: Some(DirectCaseTarget {
+                                            func_id: 1,
+                                            arity: 1,
+                                            captures: vec![VarRef::Local(0)],
+                                        }),
+                                        fallback: IrExpr::Error,
+                                    }],
+                                },
+                            ],
+                        }),
+                    },
+                ),
+                func(1, FuncKind::CaseTarget(1), 1, 1, case_body),
+            ],
+        };
+        check(&module_b, 555, "case-direct");
+    }
+
+    /// Bulk-memory fast helpers must reject addresses/lengths outside
+    /// `0..=u32::MAX` exactly like the generic `mem_addr`, even when the
+    /// linear memory is large enough that the raw range would fit.
+    #[test]
+    fn mem_fast_u32_bounds_parity() {
+        // Source-level parity at the default memory size.
+        trap_parity("(program 1.1.0 [[[(builtin memSet) (con integer 4294967296)] (con integer 0)] (con integer 0)])");
+        trap_parity("(program 1.1.0 [[[(builtin memCopy) (con integer 4294967296)] (con integer 0)] (con integer 0)])");
+        trap_parity("(program 1.1.0 [[[(builtin memMove) (con integer 4294967296)] (con integer 0)] (con integer 0)])");
+
+        // Direct helper level with a pretend 4 GiB linear memory: the
+        // generic path rejects 2^32 via `mem_addr`, so the fast helpers
+        // must fall back instead of succeeding on a zero-length range.
+        use crate::runtime::encode_fixnum;
+        let big = 1i64 << 32;
+        let mut ctx = RuntimeCtx::new(ExBudget::unlimited(), false, &[]);
+        ctx.linear_mem_len = big as usize;
+        let enc = encode_fixnum;
+        let zero = enc(0);
+        let set_dst = unsafe { rt_mem_set_fast(&mut ctx, enc(big), zero, zero) };
+        assert_eq!(set_dst, VAL_ERR, "MemSet dst=2^32 must reject like mem_addr");
+        assert!(ctx.error.is_some(), "MemSet dst=2^32 must set the builtin error");
+        let copy_dst = unsafe { rt_mem_copy_fast(&mut ctx, enc(big), zero, zero) };
+        assert_eq!(copy_dst, VAL_ERR, "MemCopy dst=2^32 must reject like mem_addr");
+        let move_dst = unsafe { rt_mem_move_fast(&mut ctx, enc(big), zero, zero) };
+        assert_eq!(move_dst, VAL_ERR, "MemMove dst=2^32 must reject like mem_addr");
+        let copy_src = unsafe { rt_mem_copy_fast(&mut ctx, zero, enc(big), zero) };
+        assert_eq!(copy_src, VAL_ERR, "MemCopy src=2^32 must reject like mem_addr");
+        let set_len = unsafe { rt_mem_set_fast(&mut ctx, zero, zero, enc(big)) };
+        assert_eq!(set_len, VAL_ERR, "MemSet len=2^32 must reject like mem_addr");
+        let copy_len = unsafe { rt_mem_copy_fast(&mut ctx, zero, zero, enc(big)) };
+        assert_eq!(copy_len, VAL_ERR, "MemCopy len=2^32 must reject like mem_addr");
+        let move_len = unsafe { rt_mem_move_fast(&mut ctx, zero, zero, enc(big)) };
+        assert_eq!(move_len, VAL_ERR, "MemMove len=2^32 must reject like mem_addr");
+        // In-range zero-length operations still succeed on the fast path.
+        let ok = unsafe { rt_mem_set_fast(&mut ctx, zero, zero, zero) };
+        assert_eq!(ok, VAL_UNIT, "MemSet(0,0,0) must succeed");
     }
 }

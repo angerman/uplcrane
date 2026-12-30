@@ -5,6 +5,7 @@
 //! real guest framebuffer (or state record).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -219,7 +220,7 @@ pub const SNAPSHOT_HEAD_BYTES: usize = 128;
 
 /// Telemetry snapshot for the inspector panel. All values are
 /// measured from the live guest; nothing is synthesized.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
     pub title: String,
     pub source_format: String,
@@ -422,13 +423,82 @@ fn update_snapshot_frame(last: &mut Arc<[u8]>, generation: &mut u64, raw: &[u8])
     true
 }
 
-/// Everything the UI thread reads from the worker.
-#[derive(Debug, Clone, Default)]
+/// Everything the UI thread reads from the worker. Cloning
+/// this struct is O(1): `telemetry` and the framebuffer bytes
+/// are `Arc`s, so a UI snapshot never copies strings or pixels.
+#[derive(Debug, Clone)]
 pub struct SharedState {
     pub phase: RuntimePhase,
-    pub telemetry: TelemetrySnapshot,
+    pub telemetry: Arc<TelemetrySnapshot>,
     pub framebuffer: FrameBufferSnapshot,
 }
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            phase: RuntimePhase::Empty,
+            telemetry: Arc::new(TelemetrySnapshot::default()),
+            framebuffer: FrameBufferSnapshot::default(),
+        }
+    }
+}
+
+/// Coalescing frame-wake signal from the JIT worker to the GUI
+/// event loop. The first `wake()` in a burst flips `pending`
+/// and invokes the notifier (which posts a user event to the
+/// winit loop); further wakes while `pending` is set are
+/// dropped. The GUI clears `pending` when it consumes the
+/// event, re-arming the signal for the next burst.
+#[derive(Clone)]
+pub struct FrameWaker {
+    pub frame_wake_pending: Arc<AtomicBool>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl FrameWaker {
+    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            frame_wake_pending: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(notify),
+        }
+    }
+
+    /// Signal that a new frame / phase / telemetry is ready.
+    /// Coalesced: only the first wake per burst notifies.
+    pub fn wake(&self) {
+        if !self.frame_wake_pending.swap(true, Ordering::AcqRel) {
+            (self.notify)();
+        }
+    }
+
+    /// Consume the pending signal (GUI thread, on wake event).
+    pub fn clear(&self) {
+        self.frame_wake_pending.store(false, Ordering::Release);
+    }
+}
+
+/// Advance a fixed-step schedule by one period from its
+/// scheduled start (never from "now" after the tic, which
+/// would add the tic's execution time on top of every period
+/// and drift slow). If the worker fell behind by more than
+/// one whole period, clamp to `now` instead of bursting
+/// catch-up tics (no spiral of death).
+fn advance_next_due(scheduled: Instant, period: Duration, now: Instant) -> Instant {
+    let next = scheduled + period;
+    if now > next + period {
+        now
+    } else {
+        next
+    }
+}
+
+/// How often interactive (non-forced) publishes swap in a
+/// fresh telemetry `Arc`. ~15 Hz keeps the inspector/status
+/// strip readable while framebuffer publishes stay immediate
+/// on every new frame; forced publishes (pause, step, clock
+/// change, load, record start/stop, input flushes) always
+/// swap immediately.
+const TELEMETRY_PUBLISH_INTERVAL: Duration = Duration::from_millis(66);
 
 impl Default for RuntimePhase {
     fn default() -> Self {
@@ -1003,6 +1073,9 @@ pub struct RuntimeHandle {
     tx: Sender<RuntimeCommand>,
     pub shared: Arc<Mutex<SharedState>>,
     pub audio: crate::audio::AudioSink,
+    /// Set by the worker when a new frame/phase/telemetry is
+    /// published; cleared by the GUI when it consumes the wake.
+    pub frame_wake_pending: Arc<AtomicBool>,
 }
 
 impl RuntimeHandle {
@@ -1011,9 +1084,18 @@ impl RuntimeHandle {
         self.tx.send(cmd).is_ok()
     }
 
-    /// Clone of the latest shared state for one UI frame.
+    /// O(1) zero-allocation snapshot for one UI frame: clones
+    /// the telemetry `Arc` and the framebuffer `Arc` only.
+    /// The mutex is held just long enough to clone those
+    /// pointers — never across JIT execution, hashing, or
+    /// GPU calls.
     pub fn snapshot(&self) -> SharedState {
         lock_shared(&self.shared).clone()
+    }
+
+    /// Consume a coalesced frame wake (re-arms the signal).
+    pub fn clear_frame_wake(&self) {
+        self.frame_wake_pending.store(false, Ordering::Release);
     }
 }
 
@@ -1038,22 +1120,31 @@ fn elevate_jit_thread_qos() {}
 
 /// Spawn the JIT worker thread and the audio sink.
 pub fn spawn_runtime() -> RuntimeHandle {
+    spawn_runtime_with_waker(FrameWaker::new(|| {}))
+}
+
+/// Spawn the JIT worker thread and the audio sink, wiring the
+/// worker's publish path to `waker` so new frames wake the
+/// GUI event loop immediately (demand-driven redraws).
+pub fn spawn_runtime_with_waker(waker: FrameWaker) -> RuntimeHandle {
     let audio = crate::audio::AudioSink::new();
     let audio_shared = audio.shared();
     let shared = Arc::new(Mutex::new(SharedState::default()));
     let (tx, rx) = channel::<RuntimeCommand>();
     let thread_shared = shared.clone();
+    let frame_wake_pending = Arc::clone(&waker.frame_wake_pending);
     std::thread::Builder::new()
         .name("uplcrane-player-jit".to_string())
         .spawn(move || {
             elevate_jit_thread_qos();
-            worker_loop(rx, thread_shared, Some(audio_shared))
+            worker_loop(rx, thread_shared, Some(audio_shared), Some(waker))
         })
         .expect("failed to spawn JIT worker thread");
     RuntimeHandle {
         tx,
         shared,
         audio,
+        frame_wake_pending,
     }
 }
 
@@ -1145,6 +1236,12 @@ struct WorkerState {
     window_start: Instant,
     window_tics: u64,
     next_due: Option<Instant>,
+    /// Wakes the GUI event loop when a publish changes what
+    /// it should draw. `None` on paths without a GUI loop.
+    waker: Option<FrameWaker>,
+    /// When the last telemetry `Arc` was swapped in (cadence
+    /// for non-forced publishes; see `publish`).
+    last_telemetry_at: Option<Instant>,
 }
 
 impl Default for WorkerState {
@@ -1167,17 +1264,26 @@ impl Default for WorkerState {
             window_start: Instant::now(),
             window_tics: 0,
             next_due: None,
+            waker: None,
+            last_telemetry_at: None,
         }
     }
 }
 
 impl WorkerState {
-    fn publish(&mut self, shared: &Arc<Mutex<SharedState>>) {
-        let mut state = lock_shared(shared);
-        if let Some(runner) = &self.runner {
+    fn wake_frame(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
+
+    /// Build a fresh telemetry snapshot from the runner. Runs
+    /// outside the shared-state mutex; the caller decides how
+    /// often it may replace the published `Arc`.
+    fn build_telemetry(&self, runner: &Runner) -> TelemetrySnapshot {
             let stats = runner.stats();
-            let snap_probe = runner.snapshot.clone();
-            state.telemetry = TelemetrySnapshot {
+            let snap_probe = &runner.snapshot;
+            TelemetrySnapshot {
                 title: runner.resolved.title.clone(),
                 source_format: runner.resolved.source_format.to_string(),
                 cartridge_path: runner.resolved.source_path.display().to_string(),
@@ -1243,35 +1349,90 @@ impl WorkerState {
                     self.recorded_sha.clone()
                 },
                 replay_result: self.replay_result.clone(),
-            };
-            if runner.kind != CartridgeKind::StateSnapshot && !runner.last_rgba.is_empty() {
-                if runner.fb_generation != self.last_published_fb_generation {
-                    self.last_published_fb_generation = runner.fb_generation;
-                    self.generation += 1;
-                    state.framebuffer = FrameBufferSnapshot {
-                        generation: self.generation,
-                        width: runner.resolved.width,
-                        height: runner.resolved.height,
-                        // O(1) Arc refcount bump, no frame copy.
-                        rgba: Arc::clone(&runner.last_rgba),
-                    };
-                }
-                // Unchanged frame: keep the published snapshot
-                // (and its generation) as-is.
-            } else {
-                self.last_published_fb_generation = runner.fb_generation;
-                state.framebuffer = FrameBufferSnapshot {
-                    generation: self.generation,
-                    width: runner.resolved.width,
-                    height: runner.resolved.height,
-                    rgba: Arc::from([]),
-                };
             }
+    }
+
+    /// Publish the latest framebuffer (immediately, on every
+    /// new frame) and — subject to `force_telemetry` / the
+    /// ~15 Hz cadence — the latest telemetry `Arc`. The mutex
+    /// is held only to swap pointers, never across JIT
+    /// execution, hashing, or snapshot building.
+    fn publish(&mut self, shared: &Arc<Mutex<SharedState>>, force_telemetry: bool) {
+        let now = Instant::now();
+        let want_telemetry = force_telemetry
+            || self
+                .last_telemetry_at
+                .is_none_or(|t| now.duration_since(t) >= TELEMETRY_PUBLISH_INTERVAL);
+        let telemetry = if want_telemetry {
+            self.runner
+                .as_ref()
+                .map(|runner| Arc::new(self.build_telemetry(runner)))
+        } else {
+            None
+        };
+        let mut frame_changed = false;
+        let mut telemetry_changed = false;
+        {
+            let mut state = lock_shared(shared);
+            if let Some(telemetry) = telemetry {
+                if *state.telemetry != *telemetry {
+                    state.telemetry = telemetry;
+                    telemetry_changed = true;
+                }
+            }
+            if let Some(runner) = &self.runner {
+                if runner.kind != CartridgeKind::StateSnapshot && !runner.last_rgba.is_empty() {
+                    if runner.fb_generation != self.last_published_fb_generation {
+                        self.last_published_fb_generation = runner.fb_generation;
+                        self.generation += 1;
+                        state.framebuffer = FrameBufferSnapshot {
+                            generation: self.generation,
+                            width: runner.resolved.width,
+                            height: runner.resolved.height,
+                            // O(1) Arc refcount bump, no frame copy.
+                            rgba: Arc::clone(&runner.last_rgba),
+                        };
+                        frame_changed = true;
+                    }
+                    // Unchanged frame: keep the published snapshot
+                    // (and its generation) as-is.
+                } else {
+                    self.last_published_fb_generation = runner.fb_generation;
+                    if state.framebuffer.width != runner.resolved.width
+                        || state.framebuffer.height != runner.resolved.height
+                        || !state.framebuffer.rgba.is_empty()
+                    {
+                        state.framebuffer = FrameBufferSnapshot {
+                            generation: self.generation,
+                            width: runner.resolved.width,
+                            height: runner.resolved.height,
+                            rgba: Arc::from([]),
+                        };
+                    }
+                }
+            }
+        }
+        if telemetry_changed {
+            self.last_telemetry_at = Some(now);
+        }
+        if frame_changed || telemetry_changed {
+            self.wake_frame();
         }
     }
 
     fn set_phase(&self, shared: &Arc<Mutex<SharedState>>, phase: RuntimePhase) {
-        lock_shared(shared).phase = phase;
+        let changed = {
+            let mut state = lock_shared(shared);
+            if state.phase == phase {
+                false
+            } else {
+                state.phase = phase;
+                true
+            }
+        };
+        if changed {
+            self.wake_frame();
+        }
     }
 
     fn fail(&self, shared: &Arc<Mutex<SharedState>>, msg: String) {
@@ -1301,7 +1462,7 @@ impl WorkerState {
                         expected_extensions,
                     },
                 );
-                self.publish(shared);
+                self.publish(shared, true);
                 return;
             }
             Err(LoadError::Invalid(msg)) => {
@@ -1320,8 +1481,12 @@ impl WorkerState {
     ) {
         self.waiting_path = None;
         let stage_shared = shared.clone();
+        let stage_waker = self.waker.clone();
         let built = Runner::build(resolved, audio.clone(), |stage| {
             lock_shared(&stage_shared).phase = RuntimePhase::Loading(stage);
+            if let Some(waker) = &stage_waker {
+                waker.wake();
+            }
         });
         match built {
             Ok(mut runner) => {
@@ -1354,7 +1519,7 @@ impl WorkerState {
                         RuntimePhase::Running
                     },
                 );
-                self.publish(shared);
+                self.publish(shared, true);
             }
             Err(msg) => self.fail(shared, msg),
         }
@@ -1390,7 +1555,10 @@ impl WorkerState {
                     self.window_tics = 0;
                     self.window_start = Instant::now();
                 }
-                self.publish(shared);
+                // Interactive tics publish telemetry on the
+                // ~15 Hz cadence; a paused step is a one-off
+                // publish and must land immediately.
+                self.publish(shared, self.paused);
             }
             Err(msg) => {
                 let msg = format!("guest tic {}: {msg}", runner.tic_count + 1);
@@ -1484,7 +1652,37 @@ impl WorkerState {
                 RuntimePhase::Running
             },
         );
-        self.publish(shared);
+        self.publish(shared, true);
+    }
+}
+
+/// How long the worker may sleep waiting for the next
+/// command before it must tic: `None` blocks indefinitely
+/// (idle/paused/loading — a command wakes it), `Some(0)`
+/// polls without sleeping (uncapped, or a tic is due now),
+/// and `Some(d)` sleeps until the next tic is due or a
+/// command arrives, whichever comes first.
+fn pacing_timeout(st: &WorkerState, shared: &Arc<Mutex<SharedState>>) -> Option<Duration> {
+    if st.runner.is_none() || st.paused {
+        return None;
+    }
+    if !matches!(lock_shared(shared).phase, RuntimePhase::Running) {
+        return None;
+    }
+    let native_hz = st
+        .runner
+        .as_ref()
+        .map(|r| r.resolved.clock_hz)
+        .unwrap_or(35);
+    match st.clock_mode.target_hz(native_hz) {
+        None => Some(Duration::ZERO),
+        Some(_hz) => {
+            let now = Instant::now();
+            Some(
+                st.next_due
+                    .map_or(Duration::ZERO, |due| due.saturating_duration_since(now)),
+            )
+        }
     }
 }
 
@@ -1492,13 +1690,26 @@ fn worker_loop(
     rx: Receiver<RuntimeCommand>,
     shared: Arc<Mutex<SharedState>>,
     audio: Option<AudioShared>,
+    waker: Option<FrameWaker>,
 ) {
     let mut st = WorkerState::default();
+    st.waker = waker;
     loop {
-        let cmd = match rx.recv_timeout(Duration::from_millis(2)) {
-            Ok(cmd) => Some(cmd),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        let cmd = match pacing_timeout(&st, &shared) {
+            None => match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            },
+            Some(Duration::ZERO) => match rx.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            },
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(cmd) => Some(cmd),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
         };
         match cmd {
             Some(RuntimeCommand::Shutdown) | None => {
@@ -1539,7 +1750,7 @@ fn worker_loop(
                             RuntimePhase::Running
                         },
                     );
-                    st.publish(&shared);
+                    st.publish(&shared, true);
                 }
             }
             Some(RuntimeCommand::StepOneTic) => {
@@ -1554,7 +1765,7 @@ fn worker_loop(
             Some(RuntimeCommand::SetClockMode(mode)) => {
                 st.clock_mode = mode;
                 st.next_due = None;
-                st.publish(&shared);
+                st.publish(&shared, true);
             }
             Some(RuntimeCommand::Input(ev)) => {
                 st.held.track(&ev);
@@ -1565,7 +1776,10 @@ fn worker_loop(
                             if st.recording {
                                 st.replay_log.record(at, ev);
                             }
-                            st.publish(&shared);
+                            // Inputs arrive in bursts (gamepad
+                            // poll, key repeats); telemetry
+                            // follows on the ~15 Hz cadence.
+                            st.publish(&shared, false);
                         }
                         Err(msg) => st.fail(&shared, format!("input: {msg}")),
                     }
@@ -1587,7 +1801,7 @@ fn worker_loop(
                         st.recorded_tics = 0;
                         st.recorded_sha = String::new();
                         st.replay_result = None;
-                        st.publish(&shared);
+                        st.publish(&shared, true);
                     }
                 }
             }
@@ -1600,7 +1814,7 @@ fn worker_loop(
                     st.recorded_tics = runner.tic_count;
                     st.recorded_sha = runner.frame_sha256.clone();
                 }
-                st.publish(&shared);
+                st.publish(&shared, true);
             }
             Some(RuntimeCommand::VerifyReplay) => {
                 if !st.recording {
@@ -1615,7 +1829,7 @@ fn worker_loop(
                     }
                     st.verify_replay(&shared);
                     st.recording = true;
-                    st.publish(&shared);
+                    st.publish(&shared, true);
                 }
             }
         }
@@ -1644,14 +1858,14 @@ fn worker_loop(
                 Some(hz) => {
                     let period = Duration::from_secs_f64(1.0 / hz);
                     let now = Instant::now();
-                    let due = *st.next_due.get_or_insert(now + period);
+                    // First tic is due immediately; afterwards
+                    // the schedule advances from the scheduled
+                    // start by exactly one period (drift-free),
+                    // clamped when behind by > 1 period.
+                    let due = st.next_due.unwrap_or(now);
                     if now >= due {
                         st.do_tic(&shared, tic_policy);
-                        let mut next = due + period;
-                        if next <= now {
-                            next = now + period;
-                        }
-                        st.next_due = Some(next);
+                        st.next_due = Some(advance_next_due(due, period, Instant::now()));
                     }
                 }
             }
@@ -1771,8 +1985,13 @@ pub fn run_headless(
     let source_format = resolved.source_format.to_string();
     let (width, height) = (resolved.width, resolved.height);
     let mut runner = Runner::build(resolved.clone(), None, |_| {})?;
-    for _ in 0..tics {
-        runner.tick_once()?;
+    for tic in 0..tics {
+        let policy = if tic + 1 == tics {
+            HashPolicy::Always
+        } else {
+            HashPolicy::Never
+        };
+        runner.tick_once_with_policy(policy)?;
     }
     let kind = runner.kind;
     let is_snapshot = kind == CartridgeKind::StateSnapshot;
@@ -2151,5 +2370,106 @@ mod tests {
             compute_frame_sha256(true, &pixel, record),
             independent(&pixel)
         );
+    }
+
+    #[test]
+    fn shared_state_snapshot_shares_telemetry_arc_when_unchanged() {
+        let shared = Arc::new(Mutex::new(SharedState {
+            phase: RuntimePhase::Running,
+            telemetry: Arc::new(TelemetrySnapshot {
+                title: "DOOM".to_string(),
+                tic_count: 7,
+                ..TelemetrySnapshot::default()
+            }),
+            framebuffer: FrameBufferSnapshot {
+                generation: 3,
+                width: 2,
+                height: 1,
+                rgba: Arc::from([1u8, 2, 3, 4, 5, 6, 7, 8]),
+            },
+        }));
+
+        // Repeated snapshots share the telemetry (and pixel)
+        // allocation: zero string/byte copies on the GUI thread.
+        let first = lock_shared(&shared).clone();
+        let second = lock_shared(&shared).clone();
+        assert!(Arc::ptr_eq(&first.telemetry, &second.telemetry));
+        assert!(Arc::ptr_eq(&first.framebuffer.rgba, &second.framebuffer.rgba));
+        assert_eq!(first.telemetry.title, "DOOM");
+        assert_eq!(first.telemetry.tic_count, 7);
+
+        // Publishing identical telemetry keeps the same Arc;
+        // changed telemetry swaps in a fresh one.
+        let same = Arc::clone(&first.telemetry);
+        {
+            let mut guard = lock_shared(&shared);
+            if *guard.telemetry != *same {
+                guard.telemetry = same;
+            }
+        }
+        assert!(Arc::ptr_eq(&lock_shared(&shared).telemetry, &first.telemetry));
+        let changed = Arc::new(TelemetrySnapshot {
+            tic_count: 8,
+            ..TelemetrySnapshot::default()
+        });
+        lock_shared(&shared).telemetry = Arc::clone(&changed);
+        assert!(Arc::ptr_eq(&lock_shared(&shared).telemetry, &changed));
+        assert!(!Arc::ptr_eq(&lock_shared(&shared).telemetry, &first.telemetry));
+    }
+
+    #[test]
+    fn advance_next_due_is_drift_free_and_clamps_overruns() {
+        let period = Duration::from_millis(16);
+        let t0 = Instant::now();
+        // Tic scheduled at t0 finishes at t0+5ms: next due is
+        // t0+period exactly, NOT finish+period (which would
+        // drift slow by the tic's execution time every tic).
+        assert_eq!(
+            advance_next_due(t0, period, t0 + Duration::from_millis(5)),
+            t0 + period
+        );
+        // Slight overrun into the next period: schedule is
+        // preserved (next due already past -> tic immediately).
+        assert_eq!(
+            advance_next_due(t0, period, t0 + Duration::from_millis(20)),
+            t0 + period
+        );
+        // Exactly one period behind (now == next + period):
+        // not yet clamped.
+        assert_eq!(
+            advance_next_due(t0, period, t0 + 2 * period),
+            t0 + period
+        );
+        // Behind by more than one period: clamped to now, no
+        // spiral-of-death catch-up burst.
+        let late = t0 + Duration::from_millis(100);
+        assert_eq!(advance_next_due(t0, period, late), late);
+    }
+
+    #[test]
+    fn frame_waker_coalesces_burst_and_rearms_after_clear() {
+        use std::sync::atomic::AtomicUsize;
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&notified);
+        let waker = FrameWaker::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!waker.frame_wake_pending.load(Ordering::SeqCst));
+
+        // A burst of publishes notifies exactly once.
+        waker.wake();
+        waker.wake();
+        waker.wake();
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        assert!(waker.frame_wake_pending.load(Ordering::SeqCst));
+
+        // Consuming the wake (GUI side) re-arms the signal:
+        // the next burst notifies again, exactly once.
+        waker.clear();
+        assert!(!waker.frame_wake_pending.load(Ordering::SeqCst));
+        waker.wake();
+        waker.wake();
+        assert_eq!(notified.load(Ordering::SeqCst), 2);
+        assert!(waker.frame_wake_pending.load(Ordering::SeqCst));
     }
 }

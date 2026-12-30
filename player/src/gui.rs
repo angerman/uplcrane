@@ -4,11 +4,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -16,7 +17,10 @@ use crate::cartridge::is_asset_path;
 use crate::gpu::{GpuState, Presentation, ShaderMode, fit_rect};
 use crate::theme::{INSPECTOR_W, VIEWPORT_INSET_PT, apply_theme};
 use crate::input::{GamepadPoller, InputEvent, LiveInput};
-use crate::runtime::{ClockMode, RuntimeCommand, RuntimeHandle, RuntimePhase, spawn_runtime};
+use crate::runtime::{
+    ClockMode, FrameWaker, RuntimeCommand, RuntimeHandle, RuntimePhase,
+    spawn_runtime_with_waker,
+};
 use crate::ui::{
     DropKind, UiAction, UiState, classify_drop, draw_ui,
 };
@@ -26,6 +30,10 @@ use crate::ui::{
 const DEFAULT_WINDOW: (f64, f64) = (960.0, 720.0);
 /// Smallest window that still fits the full toolbar.
 const MIN_WINDOW: (f64, f64) = (840.0, 560.0);
+/// Bounded present retries after a recoverable surface error.
+const MAX_PRESENT_RETRIES: u8 = 4;
+/// Delay between present retries (about one frame at 60 Hz).
+const PRESENT_RETRY_DELAY: Duration = Duration::from_millis(16);
 
 /// Whether a key press toggles the inspector: Cmd+I (Ctrl+I off
 /// macOS) always, and a bare I only while no guest is loaded
@@ -46,6 +54,33 @@ fn is_inspector_shortcut(code: KeyCode, mods: ModifiersState, guest_loaded: bool
 #[derive(Debug)]
 pub enum AppEvent {
     OpenFiles(Vec<PathBuf>),
+    /// The JIT worker published a new framebuffer generation,
+    /// a phase change, or fresh telemetry (coalesced by
+    /// `FrameWaker`): redraw once, on demand.
+    FrameReady,
+}
+
+/// Gamepad poll cadence: tight while a guest runs so input
+/// stays responsive with no keyboard/mouse events, relaxed
+/// otherwise so an idle window costs nothing.
+fn gamepad_poll_cadence(phase: &RuntimePhase) -> Duration {
+    if matches!(phase, RuntimePhase::Running) {
+        Duration::from_millis(8)
+    } else {
+        Duration::from_millis(100)
+    }
+}
+
+/// Map egui's per-frame `repaint_delay` (the ROOT viewport's
+/// requested delay until the next repaint; `Duration::MAX`
+/// means "no repaint requested", zero means "immediately")
+/// to the `WaitUntil` deadline for the winit loop.
+fn egui_repaint_deadline(now: Instant, repaint_delay: Duration) -> Option<Instant> {
+    if repaint_delay == Duration::MAX {
+        None
+    } else {
+        Some(now + repaint_delay)
+    }
 }
 
 /// Register the native macOS open-documents handler. No-op on
@@ -61,7 +96,6 @@ pub fn run_gui(
     shader: Option<ShaderMode>,
     clock: Option<ClockMode>,
 ) -> Result<(), String> {
-    let runtime = spawn_runtime();
     let mut ui_state = UiState::default();
     if let Some(shader) = shader {
         ui_state.shader = shader;
@@ -73,6 +107,14 @@ pub fn run_gui(
     let event_loop = event_loop_builder
         .build()
         .map_err(|e| format!("event loop: {e}"))?;
+    // The worker wakes this loop via a user event whenever it
+    // publishes a new frame/phase/telemetry, so redraws are
+    // demand-driven instead of an unconditional 120 Hz spin.
+    let frame_proxy = event_loop.create_proxy();
+    let waker = FrameWaker::new(move || {
+        let _ = frame_proxy.send_event(AppEvent::FrameReady);
+    });
+    let runtime = spawn_runtime_with_waker(waker);
     register_open_documents_handler(event_loop.create_proxy());
     let egui_ctx = egui::Context::default();
     apply_theme(&egui_ctx);
@@ -89,7 +131,10 @@ pub fn run_gui(
         pending_asset: asset,
         viewport_rect: egui::Rect::ZERO,
         last_mouse_pos: None,
-        frame_count: 0,
+        last_gamepad_poll: Instant::now(),
+        egui_repaint_deadline: None,
+        present_retries: 0,
+        present_retry_deadline: None,
         modifiers: ModifiersState::empty(),
         inspector_key_down: false,
         grown_for_inspector: false,
@@ -113,7 +158,19 @@ struct App {
     pending_asset: Option<PathBuf>,
     viewport_rect: egui::Rect,
     last_mouse_pos: Option<(f64, f64)>,
-    frame_count: u64,
+    /// Last gamepad poll (cadence in `about_to_wait`).
+    last_gamepad_poll: Instant,
+    /// Next egui-driven repaint deadline (`repaint_delay`),
+    /// honoured via `ControlFlow::WaitUntil`.
+    egui_repaint_deadline: Option<Instant>,
+    /// Consecutive failed presents (transient surface loss): bounded
+    /// retries re-present a few frames later so a paused guest never
+    /// stays blank after a resize or surface loss. Reset to zero on
+    /// any successful present.
+    present_retries: u8,
+    /// Next scheduled present-retry wake, honoured via
+    /// `ControlFlow::WaitUntil` in `about_to_wait`.
+    present_retry_deadline: Option<Instant>,
     modifiers: ModifiersState,
     /// The I press that toggled the inspector; its repeats and
     /// release are swallowed too so the guest never sees them.
@@ -265,8 +322,70 @@ impl App {
 impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::OpenFiles(paths) => self.handle_drop(paths),
+            AppEvent::OpenFiles(paths) => {
+                self.handle_drop(paths);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            AppEvent::FrameReady => {
+                // Consume the coalesced wake first (re-arming
+                // it), then draw the freshly published state.
+                self.runtime.clear_frame_wake();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(8),
+            ));
+            return;
+        };
+        let now = Instant::now();
+        // An egui-driven repaint (cursor blink, tooltip,
+        // animation, loading spinner) whose deadline passed
+        // gets exactly one redraw; the redraw installs the
+        // next deadline (or none).
+        if self
+            .egui_repaint_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.egui_repaint_deadline = None;
+            window.request_redraw();
+        }
+        // Poll gamepads on a clean cadence even with zero
+        // keyboard/mouse events: ~8 ms while running, ~100 ms
+        // when idle. `WaitUntil` wakes us for the next poll.
+        let cadence = gamepad_poll_cadence(&self.runtime.snapshot().phase);
+        if now >= self.last_gamepad_poll + cadence {
+            self.last_gamepad_poll = now;
+            let pad = self.gamepad.poll();
+            let events = self.live.apply_gamepad(&pad);
+            self.forward(events);
+        }
+        // A failed present whose retry is due gets exactly one
+        // redraw; the redraw either presents (resetting the
+        // counter) or schedules the next bounded retry (or none).
+        if self
+            .present_retry_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.present_retry_deadline = None;
+            window.request_redraw();
+        }
+        let mut deadline = self.last_gamepad_poll + cadence;
+        if let Some(egui_deadline) = self.egui_repaint_deadline {
+            deadline = deadline.min(egui_deadline);
+        }
+        if let Some(retry_deadline) = self.present_retry_deadline {
+            deadline = deadline.min(retry_deadline);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -328,8 +447,34 @@ impl ApplicationHandler<AppEvent> for App {
         let Some(window) = self.window.clone() else {
             return;
         };
+        // egui itself reports when an event needs a repaint
+        // (mouse wheel scrolling, cursor show/hide, hover, touch,
+        // IME, scale-factor changes, ...): honour it so a paused
+        // guest still repaints the Inspector immediately.
+        let mut egui_repaint = false;
         if let Some(state) = self.egui_state.as_mut() {
-            let _ = state.on_window_event(&window, &event);
+            let resp = state.on_window_event(&window, &event);
+            egui_repaint = resp.repaint;
+        }
+        if egui_repaint {
+            window.request_redraw();
+        }
+        // Interactive input needs one egui redraw to show
+        // hover/focus/press feedback — demand-driven, once per
+        // event (winit coalesces), never a continuous spin.
+        match &event {
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::ModifiersChanged(_)
+            | WindowEvent::Focused(_)
+            | WindowEvent::HoveredFile(_)
+            | WindowEvent::HoveredFileCancelled
+            | WindowEvent::DroppedFile(_)
+            | WindowEvent::Touch(_) => {
+                window.request_redraw();
+            }
+            _ => {}
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -343,8 +488,11 @@ impl ApplicationHandler<AppEvent> for App {
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                // Demand-driven only: the next redraw is
+                // requested by a FrameReady wake, an input
+                // event, a resize, or the egui repaint
+                // deadline in `about_to_wait` — never here.
                 self.render_frame_egui();
-                window.request_redraw();
             }
             WindowEvent::DroppedFile(path) => {
                 self.ui_state.drag_paths.clear();
@@ -460,12 +608,8 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
-        self.frame_count += 1;
-        if self.frame_count % 2 == 0 {
-            let pad = self.gamepad.poll();
-            let events = self.live.apply_gamepad(&pad);
-            self.forward(events);
-        }
+        // Gamepads are polled on their own cadence in
+        // `about_to_wait`, not per redraw.
 
         let Some(egui_state) = self.egui_state.as_mut() else {
             return;
@@ -484,6 +628,15 @@ impl App {
             viewport_rect = draw_ui(ctx, &mut self.ui_state, &state, &mut actions);
         });
         self.viewport_rect = viewport_rect;
+        // Honour egui's own repaint schedule (cursor blink,
+        // tooltips, animations, loading spinner) via the
+        // `WaitUntil` deadline in `about_to_wait`.
+        let repaint_delay = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        self.egui_repaint_deadline = egui_repaint_deadline(Instant::now(), repaint_delay);
         for action in actions {
             self.handle_action(action);
         }
@@ -528,7 +681,21 @@ impl App {
         let paint_jobs = self
             .egui_ctx
             .tessellate(std::mem::take(&mut output.shapes), pixels_per_point);
-        gpu.render(present, &output, &paint_jobs, pixels_per_point);
+        // A recoverable `SurfaceError` (`Lost`/`Outdated`/`Timeout`)
+        // reports `false`: schedule a bounded retry (a short wake a
+        // few frames later) so a paused guest never stays blank
+        // after transient surface loss or a resize. Any success
+        // resets the retry counter.
+        if gpu.render(present, &output, &paint_jobs, pixels_per_point) {
+            self.present_retries = 0;
+            self.present_retry_deadline = None;
+        } else if self.present_retries < MAX_PRESENT_RETRIES {
+            self.present_retries += 1;
+            self.present_retry_deadline =
+                Some(Instant::now() + PRESENT_RETRY_DELAY);
+        } else {
+            self.present_retry_deadline = None;
+        }
     }
 }
 
@@ -549,6 +716,42 @@ mod tests {
         assert!(!is_inspector_shortcut(KeyCode::KeyI, ModifiersState::SHIFT, false));
         assert!(!is_inspector_shortcut(KeyCode::KeyI, primary | ModifiersState::SHIFT, true));
         assert!(!is_inspector_shortcut(KeyCode::KeyJ, primary, true));
+    }
+
+    #[test]
+    fn gamepad_cadence_is_tight_only_while_running() {
+        assert_eq!(
+            gamepad_poll_cadence(&RuntimePhase::Running),
+            Duration::from_millis(8)
+        );
+        for phase in [
+            RuntimePhase::Empty,
+            RuntimePhase::Paused,
+            RuntimePhase::Loading(crate::runtime::LoadStage::Reading),
+            RuntimePhase::Error("x".to_string()),
+        ] {
+            assert_eq!(
+                gamepad_poll_cadence(&phase),
+                Duration::from_millis(100),
+                "{phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn egui_repaint_deadline_maps_delay_to_instant() {
+        let now = Instant::now();
+        // No repaint requested: egui reports MAX, we wait on
+        // the gamepad/cadence deadline alone.
+        assert_eq!(egui_repaint_deadline(now, Duration::MAX), None);
+        // Immediate repaint (animations, blink): due now.
+        assert_eq!(
+            egui_repaint_deadline(now, Duration::ZERO),
+            Some(now)
+        );
+        // Delayed repaint (spinner/tooltip): due after the delay.
+        let delay = Duration::from_millis(33);
+        assert_eq!(egui_repaint_deadline(now, delay), Some(now + delay));
     }
 }
 
