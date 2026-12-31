@@ -225,6 +225,11 @@ fn install_bundled_fonts(ctx: &Context) {
         .entry(FontFamily::Monospace)
         .or_default()
         .insert(0, "JetBrainsMono-Regular".to_owned());
+    let mut bold_chain = vec!["Inter-Bold".to_owned()];
+    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+        bold_chain.extend(prop.iter().cloned());
+    }
+    fonts.families.insert(bold_family(), bold_chain);
     ctx.set_fonts(fonts);
 }
 
@@ -498,4 +503,48 @@ pub(crate) fn centered_column(ui: &mut Ui, area: Rect, width: f32, height: f32, 
         UiBuilder::new().max_rect(col).layout(Layout::top_down(Align::Center)),
         content,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guard against missing `FontFamily::Name("Inter-Bold")` registration
+    /// causing a non-unwinding panic inside macOS `WinitView::draw_rect`.
+    #[test]
+    fn apply_theme_binds_all_bundled_font_families_and_lays_out_text() {
+        let ctx = Context::default();
+        apply_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = ui.painter();
+                p.text(
+                    pos2(10.0, 10.0),
+                    Align2::LEFT_TOP,
+                    "uplcrane",
+                    FontId::new(display_pt(1440.0), bold_family()),
+                    INK,
+                );
+                p.text(
+                    pos2(10.0, 60.0),
+                    Align2::LEFT_TOP,
+                    "player",
+                    FontId::new(display_pt(1440.0), FontFamily::Proportional),
+                    INK,
+                );
+                p.text(
+                    pos2(10.0, 120.0),
+                    Align2::LEFT_TOP,
+                    "Open…  ⌘O  ⌘⌫  ⌘Z",
+                    FontId::monospace(MONO_PT),
+                    INK_2,
+                );
+            });
+        });
+        assert!(!out.shapes.is_empty(), "first frame must paint shapes");
+    }
 }

@@ -1215,7 +1215,7 @@ mod tests {
         assert!(!is_inspector_shortcut(KeyCode::KeyE, none, true));
         assert!(is_inspector_shortcut(KeyCode::KeyE, none, false));
         assert!(!is_inspector_shortcut(KeyCode::KeyE, ModifiersState::SHIFT, false));
-        assert!(!is_inspector_shortcut(KeyCode::KeyE, primary | ModifiersState::SHIFT, true));
+        assert!(!is_inspector_shortcut(KeyCode::KeyE, primary | ModifiersState::ALT, true));
         assert!(!is_inspector_shortcut(KeyCode::KeyJ, primary, true));
     }
 
@@ -1284,7 +1284,7 @@ fn _asset_filter_anchor(path: &std::path::Path) -> bool {
 #[cfg(target_os = "macos")]
 fn set_traffic_lights_visible(window: &Window, visible: bool) {
     use objc2::msg_send;
-    use objc2::runtime::AnyObject;
+    use objc2::runtime::{AnyObject, Bool};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = window.window_handle() else {
         return;
@@ -1298,16 +1298,18 @@ fn set_traffic_lights_visible(window: &Window, visible: bool) {
     }
     // SAFETY: `ns_view` is the live window view for the calling
     // thread's window; `window`/`standardWindowButton:`/`setHidden:`
-    // are standard AppKit messages, and `setHidden:` takes a BOOL.
+    // are standard AppKit messages (`NSWindowButton` is NSUInteger,
+    // `setHidden:` takes ObjC BOOL).
     unsafe {
         let ns_window: *mut AnyObject = msg_send![ns_view, window];
         if ns_window.is_null() {
             return;
         }
-        for button in 0i64..3 {
+        let hidden = Bool::new(!visible);
+        for button in 0usize..3 {
             let control: *mut AnyObject = msg_send![ns_window, standardWindowButton: button];
             if !control.is_null() {
-                let _: () = msg_send![control, setHidden: !visible];
+                let _: () = msg_send![control, setHidden: hidden];
             }
         }
     }

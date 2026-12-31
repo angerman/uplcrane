@@ -527,8 +527,12 @@ fn menu_strip(ui: &mut Ui, s: &mut UiState, state: &SharedState, actions: &mut V
 /// triangle references the exact SVG vertices, scaled with
 /// `contain` into `target` (`place`), so rendering is crisp at
 /// any physical pixel density with zero heavy dependencies.
+/// Tight bounding box of the UPLC badge ink (stripes + U) inside
+/// the 512×512 SVG viewBox (`x: 64..436`, `y: 112..400`).
+const BADGE_VIEW: (f32, f32, f32, f32) = (64.0, 112.0, 372.0, 288.0);
+
 fn badge_mesh(poly: &logo::Polygon, target: Rect, dx: f32) -> egui::epaint::Mesh {
-    let view = (0.0f32, 0.0f32, 512.0f32, 512.0f32);
+    let view = BADGE_VIEW;
     let tgt = (target.min.x, target.min.y, target.width(), target.height());
     let color = egui::Color32::from_rgb(poly.rgb.0, poly.rgb.1, poly.rgb.2);
     let mut mesh = egui::epaint::Mesh::default();
@@ -579,7 +583,7 @@ fn idle_screen(ui: &mut Ui, rect: Rect, s: &mut UiState, state: &SharedState, ac
             let (bx, bw) = (badge_rect.min.x, badge_rect.width());
             let (top, h) = (badge_rect.min.y, badge_rect.height());
             let tgt = (bx, top, bw, h);
-            let view = (0.0f32, 0.0f32, 512.0f32, 512.0f32);
+            let view = BADGE_VIEW;
             for (i, stripe) in [logo::C_POLY, logo::E_POLY, logo::K_POLY].iter().enumerate() {
                 let lag = i as f32 * 40.0;
                 let k = ((elapsed_ms as f32 - lag) / 220.0).clamp(0.0, 1.0);
@@ -637,20 +641,27 @@ fn idle_screen(ui: &mut Ui, rect: Rect, s: &mut UiState, state: &SharedState, ac
         painter.add(badge_mesh(&logo::K_POLY, badge_rect, rev));
     }
 
+    // Compute the exact rendered vertical bounds of the U ink so
+    // the lockup hangs from the U's top edge and the cue stands
+    // on the U's baseline at every aspect ratio.
+    let badge_tgt = (badge_rect.min.x, badge_rect.min.y, badge_rect.width(), badge_rect.height());
+    let (_, u_top) = logo::place(badge_tgt, BADGE_VIEW, (212.0, 112.0));
+    let (_, u_bottom) = logo::place(badge_tgt, BADGE_VIEW, (200.0, 400.0));
+
     // Two-line lockup top-aligned with the U, at c9–c12.
     let (lx, lw) = grid.span(8, 12);
     let size = display_pt(rect.width());
     let lockup = egui::FontId::new(size, bold_family());
     let lockup_reg = egui::FontId::new(size, egui::FontFamily::Proportional);
     painter.text(
-        pos2(lx, top),
+        pos2(lx, u_top),
         Align2::LEFT_TOP,
         "uplcrane",
         lockup,
         INK,
     );
     painter.text(
-        pos2(lx, top + size * 1.1),
+        pos2(lx, u_top + size * 1.1),
         Align2::LEFT_TOP,
         "player",
         lockup_reg,
@@ -661,19 +672,20 @@ fn idle_screen(ui: &mut Ui, rect: Rect, s: &mut UiState, state: &SharedState, ac
     let cue = if drag_over { "Release to boot." } else { "Drop a .zflat or .flatz cartridge anywhere." };
     let cue_font = egui::FontId::new(BODY_PT, bold_family());
     let chord_font = FontId::monospace(MONO_PT);
-    let cue_y = content_bottom - 16.0;
-    painter.text(pos2(lx, cue_y - 16.0), Align2::LEFT_TOP, cue, cue_font.clone(), INK);
-    painter.text(pos2(lx, cue_y), Align2::LEFT_TOP, "Open…  ⌘O", chord_font.clone(), INK_2);
+    let cue_lines = if shelved.is_some() { 3.0 } else { 2.0 };
+    let cue_top = (u_bottom - cue_lines * 18.0).max(u_top + size * 2.3);
+    painter.text(pos2(lx, cue_top), Align2::LEFT_TOP, cue, cue_font.clone(), INK);
+    painter.text(pos2(lx, cue_top + 18.0), Align2::LEFT_TOP, "Open…  ⌘O", chord_font.clone(), INK_2);
     // After an eject, one resume line under the cue.
     if let Some(sh) = &shelved {
         let resume = format!("Resume {} at tic {}  ⌘Z", sh.title, sh.tic);
         let resp = ui.interact(
-            Rect::from_min_size(pos2(lx, cue_y + 16.0), vec2(lw, 16.0)),
+            Rect::from_min_size(pos2(lx, cue_top + 36.0), vec2(lw, 18.0)),
             ui.id().with("idle-resume"),
             egui::Sense::click(),
         );
         painter.text(
-            pos2(lx, cue_y + 16.0),
+            pos2(lx, cue_top + 36.0),
             Align2::LEFT_TOP,
             resume,
             cue_font.clone(),
