@@ -1,13 +1,14 @@
 //! Design tokens and the painted control set for the player UI.
 //!
-//! One spec, applied everywhere: the neutral dark palette, a
-//! 4px/8px spacing scale, a three-step type scale (17 title,
-//! 13 body, 12 mono for every number and digest), and one
-//! component per interaction type (button, toggle, segmented
-//! control, key/value row, click-to-copy digest). Colour
-//! carries meaning only: blue for the one primary action,
-//! green for a verified replay match, red for errors and
-//! replay mismatch.
+//! `03 · COBALT SWISS`: the cobalt field is the space, type is
+//! the interface, the 12-column grid holds the game. One spec,
+//! applied everywhere: cobalt/room/ink tokens (mirroring
+//! `player/assets/crane-tokens.json`), a 4px/8px spacing scale,
+//! a three-step type scale (display / 13 body / 11 mono), and
+//! one component per interaction type. Colour carries meaning
+//! only: white for the one primary action, green for a
+//! verified replay match, stripe-yellow for errors and replay
+//! mismatch (5.6:1 on cobalt).
 
 use std::sync::Arc;
 
@@ -18,35 +19,63 @@ use egui::{
     Vec2, pos2, vec2,
 };
 
-/// Colour tokens (sRGB). The GPU presenter reads `CANVAS`,
-/// `MATTE`, and `HAIRLINE` from here too.
+/// Colour tokens (sRGB), mirroring
+/// `player/assets/crane-tokens.json`. The GPU presenter reads
+/// `CANVAS`, `MATTE`, and `HAIRLINE` from here too.
 pub mod palette {
     use egui::Color32;
 
-    /// Letterbox matte around the game screen.
-    pub const MATTE: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
-    /// Central canvas behind the viewport states.
-    pub const CANVAS: Color32 = Color32::from_rgb(0x11, 0x12, 0x14);
+    /// Cobalt field: idle surround, paused surround.
+    pub const COBALT: Color32 = Color32::from_rgb(0x0B, 0x2F, 0xD8);
+    /// Dark Room: the play surround once play settles.
+    pub const ROOM: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+    /// Type, rule, U.
+    pub const INK: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    /// Secondary and mono text: white at 72 % over cobalt
+    /// (pre-blended, ≈ 5.1:1).
+    pub const INK_2: Color32 = Color32::from_rgb(0xBB, 0xC5, 0xF4);
+    /// C / E / K stripes.
+    pub const STRIPE_C: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x2B);
+    pub const STRIPE_E: Color32 = Color32::from_rgb(0xFF, 0x8C, 0x1C);
+    pub const STRIPE_K: Color32 = Color32::from_rgb(0xFF, 0xC7, 0x1F);
+    /// Hover / active tints over cobalt (white .10 / .18
+    /// pre-blended; const-compatible).
+    pub const TINT_HOVER: Color32 = Color32::from_rgb(0x23, 0x44, 0xDC);
+    pub const TINT_ACTIVE: Color32 = Color32::from_rgb(0x37, 0x54, 0xDF);
+    /// Primary (inverted) hover / active.
+    pub const INV_HOVER: Color32 = Color32::from_rgb(0xE6, 0xEA, 0xFF);
+    pub const INV_ACTIVE: Color32 = Color32::from_rgb(0xCD, 0xD5, 0xFF);
+    /// Cobalt text on inverted (white) blocks (5.7:1 on white).
+    pub const COBALT_INK: Color32 = Color32::from_rgb(0x0B, 0x2F, 0xD8);
+    /// Cobalt secondary text on inverted blocks.
+    pub const COBALT_INK_2: Color32 = Color32::from_rgb(0x0B, 0x2F, 0xD8);
+
+    /// Letterbox matte around the game screen (Dark Room).
+    pub const MATTE: Color32 = ROOM;
+    /// Central canvas behind the viewport states (cobalt field).
+    pub const CANVAS: Color32 = COBALT;
     /// Toolbar, inspector, status strip.
-    pub const CHROME: Color32 = Color32::from_rgb(0x18, 0x1A, 0x1D);
+    pub const CHROME: Color32 = COBALT;
     /// Controls and cards.
-    pub const ELEVATED: Color32 = Color32::from_rgb(0x22, 0x25, 0x2A);
-    pub const HOVER: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x34);
+    pub const ELEVATED: Color32 = Color32::from_rgb(0x1E, 0x46, 0xE0);
+    pub const HOVER: Color32 = Color32::from_rgb(0x2A, 0x4F, 0xE6);
     /// Pressed controls and selected segments.
-    pub const SELECTED: Color32 = Color32::from_rgb(0x34, 0x39, 0x41);
-    /// 1px dividers, control borders, game-screen frame.
-    pub const HAIRLINE: Color32 = Color32::from_rgb(0x2C, 0x30, 0x37);
-    pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEA, 0xED);
-    pub const TEXT_2: Color32 = Color32::from_rgb(0x9B, 0xA1, 0xA6);
-    pub const MUTED: Color32 = Color32::from_rgb(0x6C, 0x72, 0x7A);
-    /// Primary action only (macOS system blue).
-    pub const ACCENT: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x2E, 0x96, 0xFF);
-    pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(0x08, 0x6D, 0xD6);
+    pub const SELECTED: Color32 = Color32::from_rgb(0x3A, 0x5C, 0xF0);
+    /// 1px dividers, control borders, game-screen frame: the
+    /// white rule.
+    pub const HAIRLINE: Color32 = INK;
+    pub const TEXT: Color32 = INK;
+    pub const TEXT_2: Color32 = INK_2;
+    /// Missing-file cells: white at 40 % over cobalt.
+    pub const MUTED: Color32 = Color32::from_rgb(0x6D, 0x82, 0xE8);
+    /// Primary action only: the inverted white block.
+    pub const ACCENT: Color32 = INK;
+    pub const ACCENT_HOVER: Color32 = INV_HOVER;
+    pub const ACCENT_PRESSED: Color32 = INV_ACTIVE;
     /// Verified replay match only.
     pub const OK: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
-    /// Errors and replay mismatch only.
-    pub const ERROR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+    /// Errors and replay mismatch: stripe-yellow (5.6:1).
+    pub const ERROR: Color32 = STRIPE_K;
 }
 
 
@@ -59,10 +88,32 @@ pub(crate) const SP_12: f32 = 12.0;
 pub(crate) const SP_16: f32 = 16.0;
 pub(crate) const SP_24: f32 = 24.0;
 
-// Type scale: title, body, numeric/mono.
+// Type scale: three sizes only — display lockup
+// (`clamp(32, 2.78vw, 56)` at runtime), 13/16 text, 11/16
+// mono with tabular figures. `TITLE_PT` backs legacy card
+// headings; the lockup uses `display_pt` below.
 pub(crate) const TITLE_PT: f32 = 17.0;
 pub(crate) const BODY_PT: f32 = 13.0;
-pub(crate) const MONO_PT: f32 = 12.0;
+pub(crate) const MONO_PT: f32 = 11.0;
+
+/// Display lockup size for the current window width:
+/// `clamp(32, 2.78vw, 56)`, line height 1.1.
+pub fn display_pt(window_w: f32) -> f32 {
+    (window_w * 0.0278).clamp(32.0, 56.0)
+}
+
+/// Bundled Inter Regular 400 (OFL).
+pub const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+/// Bundled Inter Bold 700 (OFL).
+pub const FONT_INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
+/// Bundled JetBrains Mono Regular 400 (OFL).
+pub const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// egui font family name for Inter Bold (display lockup,
+/// 700-weight labels).
+pub fn bold_family() -> FontFamily {
+    FontFamily::Name("Inter-Bold".into())
+}
 
 pub(crate) const CONTROL_H: f32 = 24.0;
 pub(crate) const PRIMARY_H: f32 = 28.0;
@@ -73,20 +124,20 @@ pub(crate) const CARD_RADIUS: u8 = 8;
 pub const INSPECTOR_W: f32 = 288.0;
 /// Matte margin between the viewport edge and the game frame.
 pub const VIEWPORT_INSET_PT: f32 = 8.0;
-/// Inspector toggle shortcut as shown in its tooltip. A bare I
-/// also works while no guest is running.
+/// Inspector toggle chord as shown in menus (E for Environment).
+/// A bare E also works while no guest is running.
 #[cfg(target_os = "macos")]
-pub(crate) const INSPECTOR_SHORTCUT: &str = "Cmd+I";
+pub(crate) const INSPECTOR_SHORTCUT: &str = "⌘E";
 #[cfg(not(target_os = "macos"))]
-pub(crate) const INSPECTOR_SHORTCUT: &str = "Ctrl+I";
+pub(crate) const INSPECTOR_SHORTCUT: &str = "Ctrl+Shift+E";
 
 // ---------------------------------------------------------------
 // Theme
 
-/// Install fonts, type scale, spacing, and the dark neutral
+/// Install fonts, type scale, spacing, and the Cobalt Swiss
 /// palette. Call once after creating the egui context.
 pub fn apply_theme(ctx: &Context) {
-    install_system_fonts(ctx);
+    install_bundled_fonts(ctx);
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.text_styles = [
@@ -146,25 +197,34 @@ pub fn apply_theme(ctx: &Context) {
     });
 }
 
-/// Use the macOS system faces (SF Pro, SF Mono) when present;
-/// egui's bundled fonts stay as glyph fallbacks elsewhere.
-fn install_system_fonts(ctx: &Context) {
+/// Install the bundled OFL faces (zero system font drift):
+/// Inter Regular 400 + Bold 700 for proportional text, JetBrains
+/// Mono Regular 400 for every number and digest. egui's built-in
+/// fonts stay as glyph fallbacks afterwards.
+fn install_bundled_fonts(ctx: &Context) {
     let mut fonts = egui::FontDefinitions::default();
-    for (family, name, path) in [
-        (FontFamily::Proportional, "sf-pro", "/System/Library/Fonts/SFNS.ttf"),
-        (FontFamily::Monospace, "sf-mono", "/System/Library/Fonts/SFNSMono.ttf"),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, name.to_owned());
-        }
-    }
+    fonts.font_data.insert(
+        "Inter-Regular".to_owned(),
+        Arc::new(egui::FontData::from_owned(FONT_INTER_REGULAR.to_vec())),
+    );
+    fonts.font_data.insert(
+        "Inter-Bold".to_owned(),
+        Arc::new(egui::FontData::from_owned(FONT_INTER_BOLD.to_vec())),
+    );
+    fonts.font_data.insert(
+        "JetBrainsMono-Regular".to_owned(),
+        Arc::new(egui::FontData::from_owned(FONT_JETBRAINS_MONO.to_vec())),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "Inter-Regular".to_owned());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "JetBrainsMono-Regular".to_owned());
     ctx.set_fonts(fonts);
 }
 
@@ -189,7 +249,6 @@ pub(crate) fn hash_lines(hash: &str, groups_per_line: usize) -> Vec<String> {
 pub(crate) enum Kind {
     Primary,
     Secondary,
-    Toggle(bool),
 }
 
 pub(crate) fn text_galley(ui: &Ui, text: &str, font: FontId) -> Arc<Galley> {
@@ -217,19 +276,17 @@ pub(crate) fn control(ui: &mut Ui, label: &str, kind: Kind, enabled: bool, min_w
                 } else {
                     ACCENT
                 };
-                (fill, Stroke::NONE, Color32::WHITE)
+                (fill, Stroke::NONE, COBALT_INK)
             }
-            (Kind::Secondary, true) | (Kind::Toggle(_), true) => {
-                let on = matches!(kind, Kind::Toggle(true));
-                let fill = if pressed || on {
+            (Kind::Secondary, true) => {
+                let fill = if pressed {
                     SELECTED
                 } else if hovered {
                     HOVER
                 } else {
                     ELEVATED
                 };
-                let text = if matches!(kind, Kind::Toggle(false)) { TEXT_2 } else { TEXT };
-                (fill, Stroke::new(1.0_f32, HAIRLINE), text)
+                (fill, Stroke::new(1.0_f32, HAIRLINE), TEXT)
             }
         };
         let painter = ui.painter();

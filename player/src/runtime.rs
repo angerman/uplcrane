@@ -423,6 +423,17 @@ fn update_snapshot_frame(last: &mut Arc<[u8]>, generation: &mut u64, raw: &[u8])
     true
 }
 
+/// Display info for the single-slot zero-loss shelf: the
+/// ejected machine waiting for Resume. The live `Runner` stays
+/// on the worker thread; this is only what the idle screen
+/// needs to render the inverted Recent cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfInfo {
+    pub title: String,
+    pub path: PathBuf,
+    pub tic: u64,
+}
+
 /// Everything the UI thread reads from the worker. Cloning
 /// this struct is O(1): `telemetry` and the framebuffer bytes
 /// are `Arc`s, so a UI snapshot never copies strings or pixels.
@@ -431,6 +442,7 @@ pub struct SharedState {
     pub phase: RuntimePhase,
     pub telemetry: Arc<TelemetrySnapshot>,
     pub framebuffer: FrameBufferSnapshot,
+    pub shelf: Option<ShelfInfo>,
 }
 
 impl Default for SharedState {
@@ -439,6 +451,7 @@ impl Default for SharedState {
             phase: RuntimePhase::Empty,
             telemetry: Arc::new(TelemetrySnapshot::default()),
             framebuffer: FrameBufferSnapshot::default(),
+            shelf: None,
         }
     }
 }
@@ -522,6 +535,14 @@ pub enum RuntimeCommand {
     StartRecording,
     StopRecording,
     VerifyReplay,
+    /// Zero-loss eject: pause the live machine and move it onto
+    /// the single-slot in-memory shelf without destroying state.
+    EjectToShelf,
+    /// Resume: pop the shelved machine back off, entering Paused
+    /// at the exact tic.
+    ResumeFromShelf,
+    /// Clear the shelf while idle (`Cartridge ▸ Discard`).
+    DiscardShelf,
     Shutdown,
 }
 
@@ -1216,8 +1237,19 @@ impl HeldInputSnapshot {
     }
 }
 
+/// A live machine parked on the zero-loss shelf: the exact
+/// `Runner` (state intact, paused at `tic`), plus display info
+/// for the idle UI.
+struct StoredMachine {
+    runner: Runner,
+    title: String,
+    path: PathBuf,
+    tic: u64,
+}
+
 struct WorkerState {
     runner: Option<Runner>,
+    shelf: Option<StoredMachine>,
     held: HeldInputSnapshot,
     paused: bool,
     clock_mode: ClockMode,
@@ -1248,6 +1280,7 @@ impl Default for WorkerState {
     fn default() -> Self {
         Self {
             runner: None,
+            shelf: None,
             held: HeldInputSnapshot::default(),
             paused: false,
             clock_mode: ClockMode::Native,
@@ -1370,10 +1403,19 @@ impl WorkerState {
         } else {
             None
         };
+        let shelf_info = self.shelf.as_ref().map(|m| ShelfInfo {
+            title: m.title.clone(),
+            path: m.path.clone(),
+            tic: m.tic,
+        });
         let mut frame_changed = false;
         let mut telemetry_changed = false;
         {
             let mut state = lock_shared(shared);
+            if state.shelf != shelf_info {
+                state.shelf = shelf_info;
+                telemetry_changed = true;
+            }
             if let Some(telemetry) = telemetry {
                 if *state.telemetry != *telemetry {
                     state.telemetry = telemetry;
@@ -1497,6 +1539,9 @@ impl WorkerState {
                     self.fail(shared, format!("held input restore: {msg}"));
                     return;
                 }
+                // Inserting another cartridge drops the old shelf:
+                // the slot holds one machine only.
+                self.shelf = None;
                 self.generation += 1;
                 // Fresh runner: force its first frame to publish.
                 self.last_published_fb_generation = u64::MAX;
@@ -1814,6 +1859,52 @@ fn worker_loop(
                     st.recorded_tics = runner.tic_count;
                     st.recorded_sha = runner.frame_sha256.clone();
                 }
+                st.publish(&shared, true);
+            }
+            Some(RuntimeCommand::EjectToShelf) => {
+                // Pause the live machine and move it onto the
+                // single-slot shelf without destroying state.
+                if let Some(mut runner) = st.runner.take() {
+                    // Exact hash at the eject tic.
+                    runner.ensure_frame_sha256();
+                    let tic = runner.tic_count;
+                    let title = runner.resolved.title.clone();
+                    let path = runner.resolved.source_path.clone();
+                    st.shelf = Some(StoredMachine {
+                        runner,
+                        title,
+                        path,
+                        tic,
+                    });
+                    st.paused = false;
+                    st.recording = false;
+                    st.replay_log.clear();
+                    st.set_phase(&shared, RuntimePhase::Empty);
+                    st.publish(&shared, true);
+                }
+            }
+            Some(RuntimeCommand::ResumeFromShelf) => {
+                // Pop the shelved machine back off, entering
+                // Paused at the exact tic.
+                if st.runner.is_none() {
+                    if let Some(stored) = st.shelf.take() {
+                        let mut runner = stored.runner;
+                        runner.ensure_frame_sha256();
+                        if let Err(msg) = st.held.apply_to(&mut runner) {
+                            st.fail(&shared, format!("held input restore: {msg}"));
+                        } else {
+                            st.last_published_fb_generation = u64::MAX;
+                            st.runner = Some(runner);
+                            st.paused = true;
+                            st.next_due = None;
+                            st.set_phase(&shared, RuntimePhase::Paused);
+                            st.publish(&shared, true);
+                        }
+                    }
+                }
+            }
+            Some(RuntimeCommand::DiscardShelf) => {
+                st.shelf = None;
                 st.publish(&shared, true);
             }
             Some(RuntimeCommand::VerifyReplay) => {
@@ -2387,6 +2478,7 @@ mod tests {
                 height: 1,
                 rgba: Arc::from([1u8, 2, 3, 4, 5, 6, 7, 8]),
             },
+            shelf: None,
         }));
 
         // Repeated snapshots share the telemetry (and pixel)

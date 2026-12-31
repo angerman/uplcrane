@@ -1,0 +1,173 @@
+name: release-player
+
+# Build, smoke-test, and publish the native `uplcrane player`
+# desktop app for all 5 desktop OS targets.
+# Trigger by pushing a player-v* tag (e.g. player-v0.1.0), or
+# manually via workflow_dispatch for a dry run.
+#
+# Canonical host: crane.uplc.dev/player (player.crane.uplc.dev
+# redirects there). Release URLs:
+# https://github.com/angerman/uplcrane/releases/download/<tag>/...
+
+on:
+  push:
+    tags:
+      - "player-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "existing player-v* tag to (re)release"
+        required: true
+      self_test_url:
+        description: "optional extra cartridge URL to --self-test (e.g. a doom-freedoom .zflat)"
+        required: false
+        default: ""
+      self_test_tics:
+        description: "tics for the optional extra --self-test"
+        required: false
+        default: "35"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-15 runners are arm64; the x86_64 slice is
+          # cross-compiled from the arm64 runner (same approach
+          # as release-doom.yml); the verify step runs the
+          # binary only when the runner arch matches, otherwise
+          # it checks linkage of the cross-compiled binary.
+          - { id: macos-arm64,    label: macos-arm64,    runner: macos-15,        target: aarch64-apple-darwin,      pkg: dmg }
+          - { id: macos-x86_64,   label: macos-x86_64,   runner: macos-15,        target: x86_64-apple-darwin,       pkg: dmg }
+          - { id: linux-x86_64,   label: linux-x86_64,   runner: ubuntu-22.04,    target: x86_64-unknown-linux-gnu,  pkg: tar.gz }
+          - { id: linux-arm64,    label: linux-arm64,    runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, pkg: tar.gz }
+          - { id: windows-x86_64, label: windows-x86_64, runner: windows-latest,  target: x86_64-pc-windows-msvc,    pkg: zip }
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Rust (nightly toolchain is pinned by rust-toolchain.toml if present, else stable)
+        shell: bash
+        run: |
+          if [ ! -f rust-toolchain.toml ] && [ ! -f rust-toolchain ]; then
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+          rustup target add "$TARGET" || true
+          rustc --version
+          cargo --version
+
+      - name: Install Linux system deps
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libasound2-dev
+
+      - name: Run player unit tests
+        shell: bash
+        run: cargo test --locked -p uplcrane-player
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked -p uplcrane-player --target "$TARGET"
+
+      - name: Smoke test (real binary, real engine)
+        shell: bash
+        run: |
+          set -eu
+          VER="${TAG#player-v}"
+          BIN="$CARGO_TARGET_DIR/$TARGET/release/uplcrane-player"
+          [ "${{ matrix.id }}" = "windows-x86_64" ] && BIN="$BIN.exe"
+          case "${{ matrix.id }}" in
+            macos-x86_64)
+              # Cross-compiled slice: verify linkage only (the
+              # identical code path executes natively on arm64).
+              file "$BIN" | grep -q "x86_64\|Mach-O 64-bit"
+              ;;
+            *)
+              "$BIN" --version | grep -Fq "$VER"
+              "$BIN" --self-test player/fixtures/flappy_cooper.zflat --self-test-tics 60
+              ;;
+          esac
+
+      - name: Extra cartridge self-test (e.g. doom-freedoom)
+        if: inputs.self_test_url != ''
+        shell: bash
+        run: |
+          set -eu
+          BIN="$CARGO_TARGET_DIR/$TARGET/release/uplcrane-player"
+          [ "${{ matrix.id }}" = "windows-x86_64" ] && BIN="$BIN.exe"
+          case "${{ matrix.id }}" in
+            macos-x86_64) echo "skip: cross-compiled slice (no exec)"; exit 0 ;;
+          esac
+          curl -sSL --max-time 300 -o "$RUNNER_TEMP/extra.zflat" "${{ inputs.self_test_url }}"
+          "$BIN" --self-test "$RUNNER_TEMP/extra.zflat" --self-test-tics "${{ inputs.self_test_tics }}"
+
+      - name: Package (sign + notarize when secrets exist)
+        shell: bash
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          player/scripts/package.sh "${{ matrix.id }}" "$TARGET" "${{ matrix.pkg }}" "${TAG#player-v}" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.id }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS.txt + manifest.json
+        working-directory: dist
+        run: |
+          test "$(ls uplcrane-player-* | wc -l)" -eq 5
+          sha256sum uplcrane-player-* > SHA256SUMS.txt
+          python3 -I - <<'PY'
+          import hashlib, json, os, datetime
+          ver = os.environ["TAG"].removeprefix("player-v")
+          ids = ["macos-arm64", "macos-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"]
+          files = sorted(f for f in os.listdir(".") if f.startswith("uplcrane-player-"))
+          def entry(i):
+              f = next(f for f in files if f"-{i}." in f)
+              b = open(f, "rb").read()
+              return {"id": i, "file": f, "bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+          json.dump({"version": ver, "date": datetime.date.today().isoformat(),
+                     "assets": [entry(i) for i in ids]}, open("manifest.json", "w"), indent=2)
+          PY
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/uplcrane-player-*'
+      - env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+             --title "uplcrane player ${TAG#player-v}" --generate-notes \
+          || gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber

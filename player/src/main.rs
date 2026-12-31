@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use uplcrane_player::runtime::{ClockMode, ReplayVerification, run_headless};
-use uplcrane_player::zflat::{PackOptions, pack_zflat};
+use uplcrane_player::zflat::{PackOptions, pack_zflat, sha256_hex};
 
 /// Framebuffer shader mode selected on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -97,6 +97,18 @@ pub struct Cli {
     #[arg(long, default_value_t = 120)]
     pub tics: u64,
 
+    /// Deterministic self-test: boot the real engine headless
+    /// (no GPU, no window), run tics, require a non-zero
+    /// framebuffer and bit-exact rebuild parity, print one
+    /// summary line, exit 0 on pass.
+    #[arg(long, value_name = "CART")]
+    pub self_test: Option<PathBuf>,
+
+    /// Tic count for `--self-test` (60 covers SNES attract and
+    /// DOOM demo paths deterministically).
+    #[arg(long, default_value_t = 60)]
+    pub self_test_tics: u64,
+
     /// Headless mode: reboot from tic 0 and assert bit-exact
     /// SHA-256 parity with the first run.
     #[arg(long)]
@@ -134,6 +146,10 @@ fn main() -> ExitCode {
 
     if let Some(png) = &cli.headless_shot {
         return run_headless_cli(&cli, png);
+    }
+
+    if let Some(cart) = &cli.self_test {
+        return run_self_test(cart, cli.self_test_tics);
     }
 
     let shader = cli.shader.map(|s| match s {
@@ -185,6 +201,66 @@ fn run_pack(args: &PackArgs) -> ExitCode {
         }
         Err(msg) => {
             eprintln!("uplcrane-player pack: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--self-test <cart>`: deterministic smoke test on the real
+/// engine. Boots headless, runs `tics` tics, requires a
+/// non-blank framebuffer/state record and bit-exact parity
+/// with a fresh rebuild from tic 0, then prints one summary
+/// line. Exit 0 only when every check passes.
+fn run_self_test(cart: &PathBuf, tics: u64) -> ExitCode {
+    match run_headless(cart, None, tics, None, true) {
+        Ok(report) => {
+            // A blank guest proves nothing: the frame (or state
+            // record) hash must differ from the empty hash and
+            // from the all-zeroes hash at the frame size.
+            let zero_len = report.width as usize * report.height as usize * 4;
+            let zero_hash = sha256_hex(&vec![0u8; zero_len.max(1)]);
+            let empty_hash = sha256_hex(&[]);
+            let nonzero = !report.frame_sha256.is_empty()
+                && report.frame_sha256 != zero_hash
+                && report.frame_sha256 != empty_hash;
+            match (&report.verify, nonzero) {
+                (Some(ReplayVerification::Match { sha256, .. }), true) => {
+                    println!(
+                        "SELF-TEST PASS title={:?} kind={} tics={} gametic={} frame_sha256={sha256} {}x{}",
+                        report.title,
+                        report.kind,
+                        report.tics,
+                        report.gametic,
+                        report.width,
+                        report.height,
+                    );
+                    ExitCode::SUCCESS
+                }
+                (Some(ReplayVerification::Mismatch { expected, actual, .. }), _) => {
+                    eprintln!(
+                        "SELF-TEST FAIL title={:?}: replay mismatch after {tics} tics (expected {expected}, actual {actual})",
+                        report.title
+                    );
+                    ExitCode::FAILURE
+                }
+                (_, false) => {
+                    eprintln!(
+                        "SELF-TEST FAIL title={:?}: blank framebuffer after {tics} tics (frame_sha256={})",
+                        report.title, report.frame_sha256
+                    );
+                    ExitCode::FAILURE
+                }
+                (other, _) => {
+                    eprintln!(
+                        "SELF-TEST FAIL title={:?}: no replay verdict ({other:?})",
+                        report.title
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(msg) => {
+            eprintln!("SELF-TEST FAIL {}: {msg}", cart.display());
             ExitCode::FAILURE
         }
     }
@@ -290,6 +366,22 @@ mod tests {
             assert_eq!(cli.shader, Some(want));
         }
         assert!(Cli::try_parse_from(["uplcrane-player", "--shader", "blur"]).is_err());
+    }
+
+    #[test]
+    fn parses_self_test_flag_with_default_tics() {
+        let cli = Cli::try_parse_from(["uplcrane-player", "--self-test", "game.zflat"]).unwrap();
+        assert_eq!(cli.self_test, Some(PathBuf::from("game.zflat")));
+        assert_eq!(cli.self_test_tics, 60);
+        let cli = Cli::try_parse_from([
+            "uplcrane-player",
+            "--self-test",
+            "game.zflat",
+            "--self-test-tics",
+            "35",
+        ])
+        .unwrap();
+        assert_eq!(cli.self_test_tics, 35);
     }
 
     #[test]

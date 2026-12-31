@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 uplcrane = { path = ".." }
 winit = "0.30"
+raw-window-handle = "0.6"
 wgpu = "24"
 egui = "0.31"
 egui-wgpu = "0.31"

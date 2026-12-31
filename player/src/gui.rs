@@ -15,6 +15,8 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::cartridge::is_asset_path;
 use crate::gpu::{GpuState, Presentation, ShaderMode, fit_rect};
+use crate::shelf::{load_recents, touch_recent};
+use crate::swiss::{BarInput, BarState, WindowState, bar_visible, window_title};
 use crate::theme::{INSPECTOR_W, VIEWPORT_INSET_PT, apply_theme};
 use crate::input::{GamepadPoller, InputEvent, LiveInput};
 use crate::runtime::{
@@ -28,23 +30,48 @@ use crate::ui::{
 /// Initial window: a calm 4:3 game-first canvas with the
 /// inspector closed.
 const DEFAULT_WINDOW: (f64, f64) = (960.0, 720.0);
-/// Smallest window that still fits the full toolbar.
-const MIN_WINDOW: (f64, f64) = (840.0, 560.0);
+/// Smallest window that keeps the 12-column grid usable.
+const MIN_WINDOW: (f64, f64) = (720.0, 480.0);
+/// Product display name, shown in the titlebar, menu bar,
+/// Mission Control, ⌘-Tab, and screen readers.
+pub const DISPLAY_NAME: &str = "uplcrane player";
 /// Bounded present retries after a recoverable surface error.
 const MAX_PRESENT_RETRIES: u8 = 4;
 /// Delay between present retries (about one frame at 60 Hz).
 const PRESENT_RETRY_DELAY: Duration = Duration::from_millis(16);
 
-/// Whether a key press toggles the inspector: Cmd+I (Ctrl+I off
-/// macOS) always, and a bare I only while no guest is loaded
-/// (neither running nor paused), because I is a game key (DOOM `i`,
-/// SNES X) and paused guests accept input for stepping/resuming.
+/// Whether a key press toggles the inspector: Cmd+E
+/// (Ctrl+Shift+E off macOS) always, and a bare E only while no
+/// guest is loaded (neither running nor paused), because E is a
+/// game key and paused guests accept input for
+/// stepping/resuming.
 fn is_inspector_shortcut(code: KeyCode, mods: ModifiersState, guest_loaded: bool) -> bool {
-    if code != KeyCode::KeyI {
+    if code != KeyCode::KeyE {
         return false;
     }
-    let primary = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
-    mods == primary || (mods.is_empty() && !guest_loaded)
+    mods == primary_mods() || (mods.is_empty() && !guest_loaded)
+}
+
+/// `Mod` from the action registry: ⌘ on macOS, Ctrl+Shift on
+/// Windows/Linux (bare Ctrl belongs to the game: DOOM fire,
+/// Windows 3.1 accelerators).
+fn primary_mods() -> ModifiersState {
+    if cfg!(target_os = "macos") {
+        ModifiersState::SUPER
+    } else {
+        ModifiersState::CONTROL | ModifiersState::SHIFT
+    }
+}
+
+/// Chord matcher for player shortcuts: exact `Mod` on macOS,
+/// `Mod` possibly combined with Alt elsewhere (so ⌥⌘O-style
+/// chords keep working off macOS too).
+fn is_mod_chord(mods: ModifiersState) -> bool {
+    if cfg!(target_os = "macos") {
+        mods == ModifiersState::SUPER
+    } else {
+        mods.contains(ModifiersState::CONTROL | ModifiersState::SHIFT)
+    }
 }
 
 /// User event for the winit event loop. On macOS, Finder
@@ -118,6 +145,8 @@ pub fn run_gui(
     register_open_documents_handler(event_loop.create_proxy());
     let egui_ctx = egui::Context::default();
     apply_theme(&egui_ctx);
+    let now = Instant::now();
+    ui_state.recents = load_recents();
     let mut app = App {
         window: None,
         gpu: None,
@@ -131,13 +160,27 @@ pub fn run_gui(
         pending_asset: asset,
         viewport_rect: egui::Rect::ZERO,
         last_mouse_pos: None,
-        last_gamepad_poll: Instant::now(),
+        last_gamepad_poll: now,
         egui_repaint_deadline: None,
         present_retries: 0,
         present_retry_deadline: None,
         modifiers: ModifiersState::empty(),
         inspector_key_down: false,
         grown_for_inspector: false,
+        last_title: String::new(),
+        cursor_last_move: now,
+        cursor_hidden: false,
+        esc_down_since: None,
+        bar_state: BarState::Hidden,
+        bar_leave_since: None,
+        bottom_dwell_since: None,
+        top_dwell_since: None,
+        dwell_deadline: None,
+        alt_down: false,
+        last_touched: None,
+        palette_was_open: false,
+        palette_paused: false,
+        traffic_visible: true,
     };
     event_loop
         .run_app(&mut app)
@@ -172,12 +215,44 @@ struct App {
     /// `ControlFlow::WaitUntil` in `about_to_wait`.
     present_retry_deadline: Option<Instant>,
     modifiers: ModifiersState,
-    /// The I press that toggled the inspector; its repeats and
+    /// The E press that toggled the inspector; its repeats and
     /// release are swallowed too so the guest never sees them.
     inspector_key_down: bool,
     /// The window was widened by `INSPECTOR_W` when the
     /// inspector opened; closing it gives that width back.
     grown_for_inspector: bool,
+    /// Last window title set (titles update only on change).
+    last_title: String,
+    /// Last pointer move, for the 1.2 s cursor-hide while playing.
+    cursor_last_move: Instant,
+    /// Whether the cursor is currently hidden.
+    cursor_hidden: bool,
+    /// When Esc was pressed down (Hold Esc 1 s releases the
+    /// pointer lock and reveals the bar).
+    esc_down_since: Option<Instant>,
+    /// Current bottom-bar state (pure `bar_visible` machine).
+    bar_state: BarState,
+    /// When the pointer left the bar zone (hide 2 s later).
+    bar_leave_since: Option<Instant>,
+    /// When the bottom-8 px dwell started (250 ms reveals).
+    bottom_dwell_since: Option<Instant>,
+    /// When the top-6 px dwell started (250 ms shows menu).
+    top_dwell_since: Option<Instant>,
+    /// Whether Alt is held (shows the menu strip).
+    alt_down: bool,
+    /// Cartridge path last recorded into recents.
+    last_touched: Option<PathBuf>,
+    /// Next scheduled dwell-check wake (bottom-8 px / top-6 px
+    /// reveal timers), honoured via `ControlFlow::WaitUntil`.
+    dwell_deadline: Option<Instant>,
+    /// Palette was open after the last frame (drives
+    /// pause-on-open / resume-on-close).
+    palette_was_open: bool,
+    /// Palette open paused a running game (resume on close).
+    palette_paused: bool,
+    /// Traffic lights currently visible (macOS, tracked to
+    /// avoid redundant objc calls).
+    traffic_visible: bool,
 }
 
 impl App {
@@ -192,6 +267,10 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // A fresh run starts on cobalt: the Dark Room settle
+        // timer restarts at the first frame.
+        self.ui_state.first_frame_at = None;
+        self.bar_state = BarState::Hidden;
         self.runtime.send(RuntimeCommand::Load {
             cartridge_path: cartridge,
             asset_path: asset,
@@ -259,6 +338,15 @@ impl App {
     /// Show or hide the inspector. Opening it widens a windowed
     /// (not maximized, not fullscreen) window by the panel width
     /// when the screen has room, so the game area keeps its
+    /// Cycle the framebuffer shader: Pixel → Scanlines → CRT.
+    fn cycle_shader(&mut self) {
+        self.ui_state.shader = match self.ui_state.shader {
+            ShaderMode::Pixel => ShaderMode::Scanlines,
+            ShaderMode::Scanlines => ShaderMode::Crt,
+            ShaderMode::Crt => ShaderMode::Pixel,
+        };
+    }
+
     /// size; closing it returns exactly that width.
     fn toggle_inspector(&mut self) {
         let open = !self.ui_state.show_inspector;
@@ -288,7 +376,26 @@ impl App {
         match action {
             UiAction::OpenCartridge => self.open_cartridge_dialog(),
             UiAction::OpenAsset => self.open_asset_dialog(),
+            UiAction::OpenRecent(path) => {
+                let asset = self.pending_asset.take();
+                self.load(path, asset);
+            }
             UiAction::ToggleInspector => self.toggle_inspector(),
+            UiAction::TogglePalette => {
+                let opening = !self.ui_state.palette_open;
+                self.ui_state.palette_open = opening;
+                self.ui_state.palette_query.clear();
+                if opening
+                    && matches!(self.runtime.snapshot().phase, RuntimePhase::Running)
+                {
+                    // Opening the palette pauses the game.
+                    self.palette_paused = true;
+                    self.runtime.send(RuntimeCommand::SetPaused(true));
+                }
+            }
+            UiAction::ToggleShortcuts => {
+                self.ui_state.shortcuts_open = !self.ui_state.shortcuts_open;
+            }
             UiAction::TogglePause => {
                 let paused = matches!(self.runtime.snapshot().phase, RuntimePhase::Paused);
                 self.runtime.send(RuntimeCommand::SetPaused(!paused));
@@ -302,7 +409,14 @@ impl App {
             UiAction::SetClock(mode) => {
                 self.runtime.send(RuntimeCommand::SetClockMode(mode));
             }
+            UiAction::SetShader(mode) => {
+                self.ui_state.shader = mode;
+            }
+            UiAction::SetSurround(mode) => {
+                self.ui_state.surround = mode;
+            }
             UiAction::SetMuted(muted) => {
+                self.ui_state.muted = muted;
                 self.runtime.audio.set_muted(muted);
             }
             UiAction::StartRecording => {
@@ -314,6 +428,256 @@ impl App {
             UiAction::VerifyReplay => {
                 self.runtime.send(RuntimeCommand::VerifyReplay);
             }
+            UiAction::Eject => {
+                let state = self.runtime.snapshot();
+                if matches!(state.phase, RuntimePhase::Running | RuntimePhase::Paused) {
+                    // Live eject: the worker shelves the exact
+                    // machine; the UI starts the 340 ms C/E/K
+                    // reverse wipe back to idle.
+                    self.ui_state.eject_anim =
+                        Some(self.egui_ctx.input(|i| i.time));
+                    self.bar_state = BarState::Hidden;
+                    self.runtime.send(RuntimeCommand::EjectToShelf);
+                } else if state.shelf.is_some() {
+                    // Idle with a shelf: Eject becomes Discard.
+                    self.runtime.send(RuntimeCommand::DiscardShelf);
+                }
+            }
+            UiAction::Resume => {
+                self.runtime.send(RuntimeCommand::ResumeFromShelf);
+            }
+            UiAction::DiscardShelf => {
+                self.runtime.send(RuntimeCommand::DiscardShelf);
+            }
+            UiAction::ToggleFullscreen => {
+                if let Some(window) = self.window.as_ref() {
+                    let next = if window.fullscreen().is_some() {
+                        None
+                    } else {
+                        Some(winit::window::Fullscreen::Borderless(None))
+                    };
+                    window.set_fullscreen(next);
+                }
+            }
+            UiAction::SaveScreenshot => {
+                self.save_screenshot();
+            }
+        }
+    }
+
+    /// Save the current frame (or the diagnostic state-record
+    /// rendering for snapshot guests) as a PNG in Downloads.
+    fn save_screenshot(&self) {
+        let state = self.runtime.snapshot();
+        if state.framebuffer.rgba.is_empty() && state.telemetry.snapshot_head.is_empty() {
+            return;
+        }
+        let (rgba, w, h) = if state.telemetry.is_state_snapshot {
+            let w = state.telemetry.fb_width.max(1);
+            let h = state.telemetry.fb_height.max(1);
+            let bytes = state.telemetry.snapshot_head.clone();
+            // Pad the head bytes for a stable diagnostic tile.
+            let mut full = vec![0u8; (w as usize) * (h as usize)];
+            let n = full.len().min(bytes.len());
+            full[..n].copy_from_slice(&bytes[..n]);
+            (crate::runtime::diagnostic_rgba(&full, w, h), w, h)
+        } else {
+            (
+                state.framebuffer.rgba.to_vec(),
+                state.framebuffer.width,
+                state.framebuffer.height,
+            )
+        };
+        let safe: String = state
+            .telemetry
+            .title
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
+        let name = format!(
+            "uplcrane-{}-tic{}.png",
+            safe.chars().take(32).collect::<String>(),
+            state.telemetry.tic_count
+        );
+        let dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(name);
+        let _ = crate::runtime::write_png(&rgba, w, h, &path);
+    }
+
+    /// Per-frame reveal bookkeeping before `draw_ui`: bottom-bar
+    /// state machine, menu-strip dwell, cursor auto-hide, and
+    /// macOS traffic lights.
+    fn update_reveal_state(&mut self, window: &Arc<Window>, state: &crate::runtime::SharedState) {
+        use crate::runtime::RuntimePhase;
+        let now = Instant::now();
+        let playing = matches!(state.phase, RuntimePhase::Running);
+        let paused = matches!(state.phase, RuntimePhase::Paused);
+        let scale = window.scale_factor();
+        let size = window.inner_size();
+        let (w_pt, h_pt) = (
+            size.width as f64 / scale,
+            size.height as f64 / scale,
+        );
+        let margin = (w_pt as f32 * 0.0333).clamp(24.0, 48.0) as f64;
+        // Pointer in points (egui space).
+        let pointer = self.last_mouse_pos.map(|(x, y)| (x / scale, y / scale));
+        let in_frame = pointer.is_some_and(|(x, y)| {
+            self.viewport_rect.contains(egui::pos2(x as f32, y as f32))
+        });
+        let in_bottom_strip =
+            pointer.is_some_and(|(_, y)| y >= h_pt - 8.0) && (playing || paused);
+        let in_top_strip = pointer.is_some_and(|(_, y)| y <= 6.0);
+        // Bottom-8 px dwell (250 ms reveals the bar).
+        if in_bottom_strip {
+            if self.bottom_dwell_since.is_none() {
+                self.bottom_dwell_since = Some(now);
+                self.dwell_deadline = Some(now + Duration::from_millis(250));
+            }
+        } else {
+            self.bottom_dwell_since = None;
+        }
+        // Top-6 px dwell (250 ms shows the menu + lights).
+        if in_top_strip {
+            if self.top_dwell_since.is_none() {
+                self.top_dwell_since = Some(now);
+                let due = now + Duration::from_millis(250);
+                self.dwell_deadline = Some(match self.dwell_deadline {
+                    Some(d) => d.min(due),
+                    None => due,
+                });
+            }
+        } else {
+            self.top_dwell_since = None;
+        }
+        let bottom_dwell_ms = self
+            .bottom_dwell_since
+            .map(|t| now.duration_since(t).as_millis().min(u128::MAX as u128) as u64)
+            .unwrap_or(0);
+        let top_revealed = self
+            .top_dwell_since
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(250));
+        self.ui_state.menu_shown = self.alt_down || top_revealed || self.ui_state.palette_open;
+        // Bar zone: the 41 px band plus 24 pt above it.
+        let zone_top = h_pt - margin - 41.0 - 24.0;
+        let in_bar_zone = pointer.is_some_and(|(_, y)| y >= zone_top);
+        let band_top = h_pt - margin - 41.0;
+        let over_bar = pointer.is_some_and(|(_, y)| y >= band_top);
+        if in_bar_zone {
+            self.bar_leave_since = None;
+        } else if self.bar_leave_since.is_none() {
+            self.bar_leave_since = Some(now);
+        }
+        let since_leave_ms = self
+            .bar_leave_since
+            .map(|t| now.duration_since(t).as_millis().min(u128::MAX as u128) as u64)
+            .unwrap_or(u64::MAX);
+        let esc_held_ms = self
+            .esc_down_since
+            .map(|t| now.duration_since(t).as_millis().min(u128::MAX as u128) as u64)
+            .unwrap_or(0);
+        self.bar_state = bar_visible(
+            self.bar_state,
+            &BarInput {
+                paused,
+                playing,
+                pointer_in_frame: in_frame,
+                pointer_in_bar_zone: in_bar_zone,
+                pointer_in_bottom_strip: in_bottom_strip,
+                esc_held_ms,
+                bottom_dwell_ms,
+                since_bar_leave_ms: since_leave_ms,
+                focus_in_bar: false,
+                pointer_over_bar: over_bar && self.bar_state == BarState::Shown,
+            },
+        );
+        self.ui_state.bar_shown = matches!(self.bar_state, BarState::Shown);
+        // Zero chrome during play: hide the cursor after 1.2 s of
+        // inactivity; any motion unhides (see `CursorMoved`).
+        if playing
+            && !self.ui_state.bar_shown
+            && !self.ui_state.menu_shown
+            && now.duration_since(self.cursor_last_move) >= Duration::from_millis(1200)
+            && !self.cursor_hidden
+        {
+            let _ = window.set_cursor_visible(false);
+            self.cursor_hidden = true;
+        }
+        // Traffic lights hide during play, restoring on top-6 px
+        // dwell (menu) or Pause.
+        #[cfg(target_os = "macos")]
+        {
+            let want = self.ui_state.menu_shown || paused || !playing;
+            if want != self.traffic_visible {
+                self.traffic_visible = want;
+                set_traffic_lights_visible(window, want);
+            }
+        }
+        let _ = w_pt;
+    }
+
+    /// Dynamic window title by state, plus recording each played
+    /// cartridge into recents once per cartridge.
+    fn update_title_and_recents(
+        &mut self,
+        window: &Arc<Window>,
+        state: &crate::runtime::SharedState,
+    ) {
+        use crate::runtime::RuntimePhase;
+        let t = &state.telemetry;
+        let title = match &state.phase {
+            RuntimePhase::Empty => WindowState::Idle,
+            RuntimePhase::Loading(_) => WindowState::Loading {
+                file: if self.ui_state.loading_name.is_empty() {
+                    "cartridge".to_string()
+                } else {
+                    self.ui_state.loading_name.clone()
+                },
+            },
+            RuntimePhase::Running => {
+                if t.is_recording {
+                    WindowState::Recording {
+                        title: t.title.clone(),
+                    }
+                } else {
+                    let hz = if t.target_hz > 0.0 {
+                        t.target_hz.round() as u32
+                    } else {
+                        t.fps.round().max(1.0) as u32
+                    };
+                    WindowState::Playing {
+                        title: t.title.clone(),
+                        hz,
+                    }
+                }
+            }
+            RuntimePhase::Paused => WindowState::Paused {
+                title: t.title.clone(),
+                tic: t.tic_count,
+            },
+            _ => WindowState::Idle,
+        };
+        let title = window_title(&title);
+        if title != self.last_title {
+            self.last_title = title.clone();
+            window.set_title(&title);
+        }
+        // Record into recents once per cartridge (first Running
+        // or Paused telemetry with a title).
+        if matches!(state.phase, RuntimePhase::Running | RuntimePhase::Paused)
+            && !t.title.is_empty()
+            && !t.cartridge_path.is_empty()
+        {
+            let path = PathBuf::from(&t.cartridge_path);
+            if self.last_touched.as_ref() != Some(&path) {
+                self.last_touched = Some(path.clone());
+                touch_recent(&path, &t.title);
+                self.ui_state.recents = load_recents();
+            }
+        }
+        if matches!(state.phase, RuntimePhase::Empty) && state.shelf.is_none() {
+            self.last_touched = None;
         }
     }
 
@@ -378,12 +742,21 @@ impl ApplicationHandler<AppEvent> for App {
             self.present_retry_deadline = None;
             window.request_redraw();
         }
+        // A dwell reveal timer whose deadline passed gets one
+        // redraw so the bar/menu appears without further input.
+        if self.dwell_deadline.is_some_and(|deadline| deadline <= now) {
+            self.dwell_deadline = None;
+            window.request_redraw();
+        }
         let mut deadline = self.last_gamepad_poll + cadence;
         if let Some(egui_deadline) = self.egui_repaint_deadline {
             deadline = deadline.min(egui_deadline);
         }
         if let Some(retry_deadline) = self.present_retry_deadline {
             deadline = deadline.min(retry_deadline);
+        }
+        if let Some(dwell) = self.dwell_deadline {
+            deadline = deadline.min(dwell);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
@@ -393,10 +766,18 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         let attrs = WindowAttributes::default()
-            .with_title("UPLCrane Player")
+            .with_title(DISPLAY_NAME)
             .with_inner_size(LogicalSize::new(DEFAULT_WINDOW.0, DEFAULT_WINDOW.1))
             .with_min_inner_size(LogicalSize::new(MIN_WINDOW.0, MIN_WINDOW.1))
             .with_theme(Some(winit::window::Theme::Dark));
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true)
+        };
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -509,6 +890,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+                self.alt_down = modifiers.state().alt_key();
             }
             WindowEvent::Focused(false) => {
                 // Focus loss: release every held key so none
@@ -518,7 +900,9 @@ impl ApplicationHandler<AppEvent> for App {
                 let events = self.live.release_all_keys();
                 self.forward(events);
                 self.inspector_key_down = false;
+                self.esc_down_since = None;
                 self.last_mouse_pos = None;
+                self.cursor_hidden = false;
                 let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
                 let _ = window.set_cursor_visible(true);
             }
@@ -535,18 +919,106 @@ impl ApplicationHandler<AppEvent> for App {
                 let PhysicalKey::Code(code) = physical_key else {
                     return;
                 };
-                if code == KeyCode::Escape && key_state == ElementState::Pressed {
-                    // Esc stays a guest key; it never closes
-                    // the window.
+                let overlay_open =
+                    self.ui_state.palette_open || self.ui_state.shortcuts_open;
+                // Esc closes the palette/sheet first; otherwise it
+                // arms the 1 s hold (releases the pointer lock and
+                // reveals the bar). Esc still reaches the guest
+                // (DOOM's menu key); it never closes the window.
+                if code == KeyCode::Escape {
+                    match key_state {
+                        ElementState::Pressed if !repeat => {
+                            if self.ui_state.palette_open {
+                                self.ui_state.palette_open = false;
+                                self.ui_state.palette_query.clear();
+                                window.request_redraw();
+                                return;
+                            } else if self.ui_state.shortcuts_open {
+                                self.ui_state.shortcuts_open = false;
+                                window.request_redraw();
+                                return;
+                            } else {
+                                self.esc_down_since = Some(Instant::now());
+                            }
+                        }
+                        ElementState::Released => {
+                            self.esc_down_since = None;
+                        }
+                        _ => {}
+                    }
+                    if overlay_open {
+                        return;
+                    }
                 }
-                if code == KeyCode::KeyI && self.inspector_key_down {
+                if code == KeyCode::KeyE && self.inspector_key_down {
                     // Repeat or release of the shortcut press.
                     if key_state == ElementState::Released {
                         self.inspector_key_down = false;
                     }
                     return;
                 }
-                if code == KeyCode::KeyI && key_state == ElementState::Pressed && !repeat {
+                // While the palette or shortcuts sheet is open,
+                // only its own chords run; typing must never
+                // reach the guest.
+                if overlay_open {
+                    if key_state == ElementState::Pressed
+                        && !repeat
+                        && code == KeyCode::KeyK
+                        && is_mod_chord(self.modifiers)
+                    {
+                        self.handle_action(UiAction::TogglePalette);
+                        window.request_redraw();
+                    }
+                    return;
+                }
+                if key_state == ElementState::Pressed && !repeat {
+                    // Player chords from the action registry.
+                    if is_mod_chord(self.modifiers) {
+                        match code {
+                            KeyCode::KeyO => {
+                                self.open_cartridge_dialog();
+                                return;
+                            }
+                            KeyCode::Backspace => {
+                                self.handle_action(UiAction::Eject);
+                                return;
+                            }
+                            KeyCode::KeyZ => {
+                                // Resume the shelved cartridge.
+                                self.handle_action(UiAction::Resume);
+                                return;
+                            }
+                            KeyCode::KeyP => {
+                                self.handle_action(UiAction::TogglePause);
+                                return;
+                            }
+                            KeyCode::KeyK => {
+                                self.handle_action(UiAction::TogglePalette);
+                                return;
+                            }
+                            KeyCode::KeyG => {
+                                self.cycle_shader();
+                                return;
+                            }
+                            KeyCode::Slash => {
+                                self.handle_action(UiAction::ToggleShortcuts);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if code == KeyCode::F11 {
+                        self.handle_action(UiAction::ToggleFullscreen);
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if code == KeyCode::KeyF
+                        && self.modifiers
+                            == (ModifiersState::SUPER | ModifiersState::CONTROL)
+                    {
+                        self.handle_action(UiAction::ToggleFullscreen);
+                        return;
+                    }
                     let guest_loaded = matches!(
                         self.runtime.snapshot().phase,
                         RuntimePhase::Running | RuntimePhase::Paused
@@ -578,6 +1050,13 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x, position.y);
+                // Any pointer motion restarts the 1.2 s cursor-hide
+                // timer and unhides immediately.
+                self.cursor_last_move = Instant::now();
+                if self.cursor_hidden {
+                    let _ = window.set_cursor_visible(true);
+                    self.cursor_hidden = false;
+                }
                 if let Some((lx, ly)) = self.last_mouse_pos {
                     let dx = (x - lx) as i32;
                     let dy = (y - ly) as i32;
@@ -602,8 +1081,10 @@ impl ApplicationHandler<AppEvent> for App {
 }
 
 impl App {
-    /// Single egui pass per frame: take winit input, run UI,
-    /// execute actions, upload the guest frame, draw GPU.
+    /// Single egui pass per frame: update the reveal state
+    /// machine (bar/menu/cursor/title/traffic lights), take
+    /// winit input, run UI, execute actions, upload the guest
+    /// frame, draw GPU.
     fn render_frame_egui(&mut self) {
         let Some(window) = self.window.clone() else {
             return;
@@ -617,6 +1098,7 @@ impl App {
         let raw_input = egui_state.take_egui_input(&window);
 
         let state = self.runtime.snapshot();
+        self.update_reveal_state(&window, &state);
         self.ui_state.pending_asset = self
             .pending_asset
             .as_ref()
@@ -637,9 +1119,28 @@ impl App {
             .map(|viewport| viewport.repaint_delay)
             .unwrap_or(Duration::MAX);
         self.egui_repaint_deadline = egui_repaint_deadline(Instant::now(), repaint_delay);
+        // Closing the palette resumes the game it paused — unless
+        // a picked command changed pause state itself (e.g. an
+        // explicit Pause/Resume) or the game was ejected.
+        let pause_toggled = actions
+            .iter()
+            .any(|a| matches!(a, UiAction::TogglePause));
+        let was_open = self.palette_was_open;
         for action in actions {
             self.handle_action(action);
         }
+        let now_open = self.ui_state.palette_open;
+        if was_open && !now_open && self.palette_paused && !pause_toggled {
+            self.palette_paused = false;
+            if matches!(self.runtime.snapshot().phase, RuntimePhase::Paused) {
+                self.runtime.send(RuntimeCommand::SetPaused(false));
+            }
+        }
+        if !now_open {
+            self.palette_paused = false;
+        }
+        self.palette_was_open = now_open;
+        self.update_title_and_recents(&window, &state);
         if let Some(state) = self.egui_state.as_mut() {
             state.handle_platform_output(&window, output.platform_output.clone());
         }
@@ -705,17 +1206,30 @@ mod tests {
 
     #[test]
     fn inspector_shortcut_never_steals_game_keys() {
-        let primary = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
+        let primary = primary_mods();
         let none = ModifiersState::empty();
-        // Cmd+I (Ctrl+I) works while a guest runs; bare I goes
-        // to the guest then, and toggles only when idle.
-        assert!(is_inspector_shortcut(KeyCode::KeyI, primary, true));
-        assert!(is_inspector_shortcut(KeyCode::KeyI, primary, false));
-        assert!(!is_inspector_shortcut(KeyCode::KeyI, none, true));
-        assert!(is_inspector_shortcut(KeyCode::KeyI, none, false));
-        assert!(!is_inspector_shortcut(KeyCode::KeyI, ModifiersState::SHIFT, false));
-        assert!(!is_inspector_shortcut(KeyCode::KeyI, primary | ModifiersState::SHIFT, true));
+        // Cmd+E (Ctrl+Shift+E) works while a guest runs; bare E
+        // goes to the guest then, and toggles only when idle.
+        assert!(is_inspector_shortcut(KeyCode::KeyE, primary, true));
+        assert!(is_inspector_shortcut(KeyCode::KeyE, primary, false));
+        assert!(!is_inspector_shortcut(KeyCode::KeyE, none, true));
+        assert!(is_inspector_shortcut(KeyCode::KeyE, none, false));
+        assert!(!is_inspector_shortcut(KeyCode::KeyE, ModifiersState::SHIFT, false));
+        assert!(!is_inspector_shortcut(KeyCode::KeyE, primary | ModifiersState::SHIFT, true));
         assert!(!is_inspector_shortcut(KeyCode::KeyJ, primary, true));
+    }
+
+    #[test]
+    fn mod_chord_is_cmd_on_macos_and_ctrl_shift_elsewhere() {
+        let chord = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        };
+        assert!(is_mod_chord(chord));
+        // Bare Ctrl is never a player chord (DOOM fire key).
+        assert!(!is_mod_chord(ModifiersState::CONTROL));
+        assert!(!is_mod_chord(ModifiersState::empty()));
     }
 
     #[test]
@@ -760,6 +1274,43 @@ mod tests {
 #[allow(dead_code)]
 fn _asset_filter_anchor(path: &std::path::Path) -> bool {
     is_asset_path(path)
+}
+
+/// Hide or show the macOS traffic lights during play (winit
+/// exposes no API for this): resolve the `NSWindow` from the
+/// raw `ns_view` handle and call
+/// `standardWindowButton(...).setHidden(..)`. Best-effort: any
+/// failure leaves the lights as they are.
+#[cfg(target_os = "macos")]
+fn set_traffic_lights_visible(window: &Window, visible: bool) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return;
+    };
+    let ns_view = h.ns_view.as_ptr() as *mut AnyObject;
+    if ns_view.is_null() {
+        return;
+    }
+    // SAFETY: `ns_view` is the live window view for the calling
+    // thread's window; `window`/`standardWindowButton:`/`setHidden:`
+    // are standard AppKit messages, and `setHidden:` takes a BOOL.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        for button in 0i64..3 {
+            let control: *mut AnyObject = msg_send![ns_window, standardWindowButton: button];
+            if !control.is_null() {
+                let _: () = msg_send![control, setHidden: !visible];
+            }
+        }
+    }
 }
 
 /// macOS Finder "Open With" / double-click / Dock-drop support:

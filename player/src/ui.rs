@@ -1,10 +1,13 @@
-//! egui layout: toolbar, central viewport states (empty, loading,
-//! asset required, error, replay verification, state snapshot),
-//! and the fixed-width inspector. Pure layout over a telemetry
+//! egui layout for `03 · COBALT SWISS`: cobalt field, exact-UPLC
+//! badge on the 12-column grid, rule + Recent strip, Dark Room
+//! surround, auto-hiding bottom bar, command palette, and the
+//! fixed-width inspector. Pure layout over a telemetry
 //! snapshot; file dialogs and runtime commands stay in `gui.rs`.
-//! Tokens and controls come from [`crate::theme`].
+//! Tokens and controls come from [`crate::theme`]; grid math
+//! from [`crate::swiss`]; the badge from [`crate::logo`].
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
@@ -13,9 +16,12 @@ use egui::{
 };
 
 use crate::gpu::ShaderMode;
+use crate::logo;
 use crate::runtime::{
     ClockMode, LoadStage, ReplayVerification, RuntimePhase, SharedState, TelemetrySnapshot,
 };
+use crate::shelf::RecentCart;
+use crate::swiss::{Surround, swiss_grid};
 use crate::theme::palette::*;
 use crate::theme::*;
 
@@ -38,6 +44,29 @@ pub struct UiState {
     /// Last click-to-copy target and its egui time, for the
     /// brief inline "Copied" confirmation.
     copied: Option<(Id, f64)>,
+    /// `Display ▸ Surround` preference (Dark Room by default).
+    pub surround: Surround,
+    /// Command palette (`⌘K`) open.
+    pub palette_open: bool,
+    /// Command palette query text.
+    pub palette_query: String,
+    /// Whether the bottom bar is currently shown (computed on
+    /// the GUI side with [`crate::swiss::bar_visible`]).
+    pub bar_shown: bool,
+    /// Whether the top menu strip is currently shown (Alt or
+    /// top-6 px dwell; on macOS the traffic lights come back
+    /// with it).
+    pub menu_shown: bool,
+    /// Keyboard-shortcuts sheet open.
+    pub shortcuts_open: bool,
+    /// Recent cartridges for the idle strip (newest first).
+    pub recents: Vec<RecentCart>,
+    /// Egui time of the eject wipe start (340 ms C/E/K reverse
+    /// wipe back to idle), if one is running.
+    pub eject_anim: Option<f64>,
+    /// Egui time of the first played frame (drives the Dark
+    /// Room cobalt → black settle).
+    pub first_frame_at: Option<f64>,
 }
 
 impl Default for UiState {
@@ -51,6 +80,15 @@ impl Default for UiState {
             loading_name: String::new(),
             pending_asset: None,
             copied: None,
+            surround: Surround::DarkRoom,
+            palette_open: false,
+            palette_query: String::new(),
+            bar_shown: false,
+            menu_shown: false,
+            shortcuts_open: false,
+            recents: Vec::new(),
+            eject_anim: None,
+            first_frame_at: None,
         }
     }
 }
@@ -71,6 +109,29 @@ pub enum UiAction {
     StartRecording,
     StopRecording,
     VerifyReplay,
+    /// Eject: pause the live machine onto the zero-loss shelf
+    /// (`⌘⌫` / `Ctrl+Shift+Backspace`); while idle with a shelf
+    /// this becomes Discard.
+    Eject,
+    /// Resume the shelved machine, entering Paused at the exact
+    /// tic (`⌘Z` / `Ctrl+Shift+Z`).
+    Resume,
+    /// Clear the shelf while idle.
+    DiscardShelf,
+    /// Open a recent cartridge by path.
+    OpenRecent(PathBuf),
+    /// Toggle the command palette (`⌘K`).
+    TogglePalette,
+    /// Toggle the keyboard-shortcuts sheet.
+    ToggleShortcuts,
+    /// `Display ▸ Surround` preference.
+    SetSurround(Surround),
+    /// `Display ▸ Shader` selection.
+    SetShader(ShaderMode),
+    /// Toggle fullscreen.
+    ToggleFullscreen,
+    /// Save the current frame to a PNG.
+    SaveScreenshot,
 }
 
 // ---------------------------------------------------------------
@@ -191,33 +252,30 @@ fn dash(s: &str) -> &str {
 
 /// Draw the whole player UI for one frame and return the
 /// central viewport rect (in points) for the GPU presenter.
+/// Zero chrome during play: the only persistent surfaces are
+/// the cobalt field itself, the on-demand menu strip, the
+/// auto-hiding bottom bar, and the inspector (when open).
 pub fn draw_ui(
     ctx: &Context,
     ui_state: &mut UiState,
     state: &SharedState,
     actions: &mut Vec<UiAction>,
 ) -> Rect {
-    let t = &state.telemetry;
     let phase = &state.phase;
     let loaded = matches!(phase, RuntimePhase::Running | RuntimePhase::Paused);
-    let paused = matches!(phase, RuntimePhase::Paused);
+    let _ = loaded;
 
-    TopBottomPanel::top("toolbar")
-        .frame(Frame::NONE.fill(CHROME).inner_margin(Margin::symmetric(SP_12 as i8, SP_8 as i8)))
-        .show(ctx, |ui| toolbar(ui, ui_state, loaded, paused, actions));
-
-    if loaded && !ui_state.show_inspector {
-        TopBottomPanel::bottom("status")
-            .exact_height(CONTROL_H)
-            .frame(Frame::NONE.fill(CHROME).inner_margin(Margin::symmetric(SP_12 as i8, 0)))
-            .show(ctx, |ui| status_strip(ui, t, paused));
+    if ui_state.menu_shown {
+        TopBottomPanel::top("menu-strip")
+            .frame(Frame::NONE.fill(COBALT).inner_margin(Margin::symmetric(SP_12 as i8, SP_4 as i8)))
+            .show(ctx, |ui| menu_strip(ui, ui_state, state, actions));
     }
 
     if ui_state.show_inspector {
         SidePanel::right("inspector")
             .exact_width(INSPECTOR_W)
             .resizable(false)
-            .frame(Frame::NONE.fill(CHROME).inner_margin(Margin::symmetric(SP_12 as i8, 0)))
+            .frame(Frame::NONE.fill(COBALT).inner_margin(Margin::symmetric(SP_12 as i8, 0)))
             .show(ctx, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
                     Frame::NONE
@@ -228,7 +286,7 @@ pub fn draw_ui(
     }
 
     let rect = egui::CentralPanel::default()
-        .frame(Frame::NONE)
+        .frame(Frame::NONE.fill(surround_color(ctx, ui_state, state)))
         .show(ctx, |ui| {
             let rect = ui.max_rect();
             viewport(ui, rect, ui_state, state, actions);
@@ -236,78 +294,746 @@ pub fn draw_ui(
         })
         .inner;
 
-    if !ui_state.drag_paths.is_empty() && !matches!(phase, RuntimePhase::Empty) {
+    if ui_state.bar_shown && matches!(phase, RuntimePhase::Running | RuntimePhase::Paused) {
+        bottom_bar(ctx, rect, ui_state, state, actions);
+    }
+
+    if ui_state.palette_open {
+        palette_window(ctx, ui_state, state, actions);
+    }
+
+    if ui_state.shortcuts_open {
+        shortcuts_window(ctx, ui_state, actions);
+    }
+
+    if !ui_state.drag_paths.is_empty() {
         drop_overlay(ctx, rect, &ui_state.drag_paths);
     }
     rect
 }
 
-fn toolbar(ui: &mut Ui, s: &mut UiState, loaded: bool, paused: bool, actions: &mut Vec<UiAction>) {
+/// Dark Room surround: cobalt until 1.5 s after the first
+/// frame, then cobalt → black over 600 ms (`ease-in-out`
+/// approximated by smoothstep). Pause fades back to cobalt in
+/// 240 ms; Resume returns to black in 600 ms. Cobalt suits the
+/// `Surround::Cobalt` preference, bright games, and launch
+/// screenshots.
+pub(crate) fn surround_color(ctx: &Context, s: &mut UiState, state: &SharedState) -> egui::Color32 {
+    let now = ctx.input(|i| i.time);
+    let paused = matches!(state.phase, RuntimePhase::Paused);
+    let playing = matches!(state.phase, RuntimePhase::Running);
+    if s.surround == Surround::Cobalt || (!playing && !paused) {
+        // Idle, loading, and error states live on the cobalt
+        // field; Cobalt preference pins it during play too.
+        if playing && s.first_frame_at.is_none() {
+            s.first_frame_at = Some(now);
+        }
+        return COBALT;
+    }
+    if playing {
+        if s.first_frame_at.is_none() {
+            s.first_frame_at = Some(now);
+        }
+        let t0 = s.first_frame_at.unwrap_or(now);
+        let elapsed = (now - t0).max(0.0);
+        // Lights down 1.5 s after the first frame, 600 ms fade.
+        let k = ((elapsed - 1.5) / 0.6).clamp(0.0, 1.0);
+        if k < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(32));
+        }
+        let k = k * k * (3.0 - 2.0 * k);
+        return lerp_color(COBALT, ROOM, k as f32);
+    }
+    // Paused: lights up (240 ms cobalt fade). Track the pause
+    // start in `first_frame_at` reuse: any settled black state
+    // lerps back quickly.
+    s.first_frame_at = None;
+    ctx.request_repaint_after(Duration::from_millis(32));
+    COBALT
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, k: f32) -> egui::Color32 {
+    let k = k.clamp(0.0, 1.0);
+    egui::Color32::from_rgb(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * k) as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * k) as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * k) as u8,
+    )
+}
+
+/// On-demand menu strip (Alt or top-6 px dwell; on macOS the
+/// traffic lights come back with it). Same actions as the
+/// native menu bar: Cartridge ▸ Playback ▸ Display ▸ Replay ▸
+/// Inspector ▸ Help. Never permanent chrome.
+fn menu_strip(ui: &mut Ui, s: &mut UiState, state: &SharedState, actions: &mut Vec<UiAction>) {
+    let t = &state.telemetry;
+    let phase = &state.phase;
+    let loaded = matches!(phase, RuntimePhase::Running | RuntimePhase::Paused);
+    let paused = matches!(phase, RuntimePhase::Paused);
+    let shelved = state.shelf.as_ref();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = SP_8;
-        if control(ui, "Open", Kind::Secondary, true, 0.0).clicked() {
-            actions.push(UiAction::OpenCartridge);
-        }
-        if control(ui, "Attach Asset", Kind::Secondary, true, 0.0).clicked() {
-            actions.push(UiAction::OpenAsset);
-        }
-        ui.add_space(SP_16);
-        // Fixed width so Pause/Resume never shifts the toolbar.
-        let label = if paused { "Resume" } else { "Pause" };
-        if control(ui, label, Kind::Secondary, loaded, 76.0).clicked() {
-            actions.push(UiAction::TogglePause);
-        }
-        if control(ui, "Step", Kind::Secondary, paused, 0.0)
-            .on_hover_text("Advance one tic while paused")
-            .clicked()
-        {
-            actions.push(UiAction::StepOneTic);
-        }
-        if control(ui, "Reset", Kind::Secondary, loaded, 0.0).clicked() {
-            actions.push(UiAction::Reset);
-        }
-        ui.add_space(SP_16);
-        if let Some(mode) = segmented(
-            ui,
-            "shader",
-            s.shader,
-            &[
-                (ShaderMode::Pixel, "Pixel"),
-                (ShaderMode::Scanlines, "Scanlines"),
-                (ShaderMode::Crt, "CRT"),
-            ],
-            None,
-        ) {
-            s.shader = mode;
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let hint = if s.show_inspector { "Hide telemetry" } else { "Show telemetry" };
-            if control(ui, "Inspector", Kind::Toggle(s.show_inspector), true, 0.0)
-                .on_hover_text(format!("{hint} ({INSPECTOR_SHORTCUT})"))
-                .clicked()
-            {
-                actions.push(UiAction::ToggleInspector);
+        ui.menu_button("Cartridge", |ui| {
+            if ui.button("Open…  ⌘O").clicked() {
+                actions.push(UiAction::OpenCartridge);
+                ui.close_menu();
             }
-            if control(ui, "Mute", Kind::Toggle(s.muted), true, 0.0).clicked() {
+            if ui.button("Add Asset…  ⌥⌘O").clicked() {
+                actions.push(UiAction::OpenAsset);
+                ui.close_menu();
+            }
+            ui.separator();
+            if !s.recents.is_empty() {
+                ui.menu_button("Open Recent ▸", |ui| {
+                    for r in s.recents.clone() {
+                        let label = if r.exists {
+                            format!("{} — {}", r.title, r.filename)
+                        } else {
+                            format!("{} — {} (Not found)", r.title, r.filename)
+                        };
+                        if ui.button(label).clicked() {
+                            actions.push(UiAction::OpenRecent(r.path.clone()));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            let eject_label = match (&shelved, loaded) {
+                (Some(sh), false) => format!("Discard \"{}\"", sh.title),
+                _ if loaded => format!("Eject \"{}\"  ⌘⌫", dash(&t.title)),
+                _ => "Eject  ⌘⌫".to_string(),
+            };
+            if ui.button(eject_label).clicked() {
+                actions.push(UiAction::Eject);
+                ui.close_menu();
+            }
+            if let Some(sh) = shelved {
+                if ui
+                    .button(format!("Resume \"{}\"  ⌘Z", sh.title))
+                    .clicked()
+                {
+                    actions.push(UiAction::Resume);
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button("Playback", |ui| {
+            let label = if paused { "Resume  ⌘P" } else { "Pause  ⌘P" };
+            if ui.add_enabled(loaded, egui::Button::new(label)).clicked() {
+                actions.push(UiAction::TogglePause);
+                ui.close_menu();
+            }
+            if ui.add_enabled(paused, egui::Button::new("Reset")).clicked() {
+                actions.push(UiAction::Reset);
+                ui.close_menu();
+            }
+            if ui.add_enabled(paused, egui::Button::new("Step One Tic")).clicked() {
+                actions.push(UiAction::StepOneTic);
+                ui.close_menu();
+            }
+            ui.separator();
+            for (mode, label) in [
+                (ClockMode::Native, "Native"),
+                (ClockMode::Hz35, "35 Hz"),
+                (ClockMode::Hz60, "60 Hz"),
+                (ClockMode::Uncapped, "Uncapped"),
+            ] {
+                let mark = if s.clock == mode { "• " } else { "  " };
+                if ui.button(format!("{mark}Clock ▸ {label}")).clicked() {
+                    s.clock = mode;
+                    actions.push(UiAction::SetClock(mode));
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button("Display", |ui| {
+            ui.menu_button("Shader ▸", |ui| {
+                for (mode, label) in [
+                    (ShaderMode::Pixel, "Pixel"),
+                    (ShaderMode::Scanlines, "Scanlines"),
+                    (ShaderMode::Crt, "CRT"),
+                ] {
+                    let mark = if s.shader == mode { "• " } else { "  " };
+                    if ui.button(format!("{mark}{label}  ⌘G")).clicked() {
+                        s.shader = mode;
+                        actions.push(UiAction::SetShader(mode));
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("Surround ▸", |ui| {
+                for (mode, label) in [
+                    (Surround::DarkRoom, "Dark Room"),
+                    (Surround::Cobalt, "Cobalt"),
+                ] {
+                    let mark = if s.surround == mode { "• " } else { "  " };
+                    if ui.button(format!("{mark}{label}")).clicked() {
+                        actions.push(UiAction::SetSurround(mode));
+                        ui.close_menu();
+                    }
+                }
+            });
+            let mute_label = if s.muted { "✓ Mute Sound" } else { "Mute Sound" };
+            if ui.button(mute_label).clicked() {
                 s.muted = !s.muted;
                 actions.push(UiAction::SetMuted(s.muted));
+                ui.close_menu();
+            }
+            if ui.button("Enter Full Screen  F11").clicked() {
+                actions.push(UiAction::ToggleFullscreen);
+                ui.close_menu();
+            }
+            if ui.add_enabled(loaded, egui::Button::new("Save Screenshot")).clicked() {
+                actions.push(UiAction::SaveScreenshot);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button("Replay", |ui| {
+            if ui.add_enabled(loaded, egui::Button::new("Record from Reset")).clicked() {
+                actions.push(UiAction::StartRecording);
+                ui.close_menu();
+            }
+            if ui.button("Verify Replay…").clicked() {
+                actions.push(UiAction::VerifyReplay);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button("Inspector", |ui| {
+            let label = if s.show_inspector {
+                format!("Hide Inspector  {INSPECTOR_SHORTCUT}")
+            } else {
+                format!("Show Inspector  {INSPECTOR_SHORTCUT}")
+            };
+            if ui.button(label).clicked() {
+                actions.push(UiAction::ToggleInspector);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button("Help", |ui| {
+            if ui.button("Command Palette  ⌘K").clicked() {
+                actions.push(UiAction::TogglePalette);
+                ui.close_menu();
+            }
+            if ui.button("Keyboard Shortcuts  ⌘/").clicked() {
+                actions.push(UiAction::ToggleShortcuts);
+                ui.close_menu();
             }
         });
     });
 }
 
-fn status_strip(ui: &mut Ui, t: &TelemetrySnapshot, paused: bool) {
-    ui.horizontal_centered(|ui| {
-        ui.label(RichText::new(dash(&t.title)).color(TEXT_2));
-        if paused {
-            ui.label(RichText::new("Paused").color(TEXT));
+/// Paint one exact badge polygon as an egui mesh: every
+/// triangle references the exact SVG vertices, scaled with
+/// `contain` into `target` (`place`), so rendering is crisp at
+/// any physical pixel density with zero heavy dependencies.
+fn badge_mesh(poly: &logo::Polygon, target: Rect, dx: f32) -> egui::epaint::Mesh {
+    let view = (0.0f32, 0.0f32, 512.0f32, 512.0f32);
+    let tgt = (target.min.x, target.min.y, target.width(), target.height());
+    let color = egui::Color32::from_rgb(poly.rgb.0, poly.rgb.1, poly.rgb.2);
+    let mut mesh = egui::epaint::Mesh::default();
+    for tri in logo::triangulate(poly) {
+        let base = mesh.vertices.len() as u32;
+        for &(x, y) in &tri {
+            let (px, py) = logo::place(tgt, view, (x + dx, y));
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(px, py),
+                uv: egui::epaint::WHITE_UV,
+                color,
+            });
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = SP_16;
-            ui.label(RichText::new(format!("tic {}", fmt_int(t.tic_count as i64))).monospace().color(TEXT_2));
-            ui.label(RichText::new(format!("{:.1} fps", t.fps)).monospace().color(TEXT_2));
+        mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    mesh
+}
+
+/// Native idle screen: cobalt field edge-to-edge, the exact
+/// UPLC badge on c1–c7, the two-line `uplcrane` (700) /
+/// `player` (400) lockup top-aligned at c9–c12, the drop cue
+/// bottom-aligned with the U baseline, and the 1 px white rule
+/// with the Recent strip hanging below it (or nothing at all
+/// on first launch: `IdleFooter::None`).
+fn idle_screen(ui: &mut Ui, rect: Rect, s: &mut UiState, state: &SharedState, actions: &mut Vec<UiAction>) {
+    let ppp = ui.ctx().pixels_per_point();
+    let grid = swiss_grid(rect.min.x, rect.min.y, rect.width(), rect.height(), ppp);
+    let m = grid.margin;
+    let painter = ui.painter().clone();
+    let drag_over = !s.drag_paths.is_empty();
+    let shelved = state.shelf.clone();
+
+    // Eject wipe (340 ms): the C, E, K stripes extend from the
+    // right window edge leftward to their U positions, staggered
+    // 0/40/80 ms over 220 ms; the lockup/strip fade in at 220 ms.
+    // Reduced motion: ui already settles to the idle screen; the
+    // wipe simply finishes early.
+    if let Some(t0) = s.eject_anim {
+        let now = ui.input(|i| i.time);
+        let elapsed_ms = ((now - t0) * 1000.0) as u64;
+        if elapsed_ms < 340 {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            let (bx, bw) = grid.span(0, 7);
+            let badge_rect = Rect::from_min_max(
+                pos2(bx, rect.top() + m),
+                pos2((bx + bw).min(rect.right() - m), rect.bottom() - m),
+            );
+            let (bx, bw) = (badge_rect.min.x, badge_rect.width());
+            let (top, h) = (badge_rect.min.y, badge_rect.height());
+            let tgt = (bx, top, bw, h);
+            let view = (0.0f32, 0.0f32, 512.0f32, 512.0f32);
+            for (i, stripe) in [logo::C_POLY, logo::E_POLY, logo::K_POLY].iter().enumerate() {
+                let lag = i as f32 * 40.0;
+                let k = ((elapsed_ms as f32 - lag) / 220.0).clamp(0.0, 1.0);
+                if k <= 0.0 {
+                    continue;
+                }
+                // Screen extent of the stripe in the badge, then
+                // extended to the right window edge.
+                let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &(x, y) in stripe.points {
+                    let (px, py) = logo::place(tgt, view, (x, y));
+                    x0 = x0.min(px);
+                    x1 = x1.max(px);
+                    y0 = y0.min(py);
+                    y1 = y1.max(py);
+                }
+                let right = rect.right() - m;
+                let left = right - (right - x0) * k;
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(left, y0), pos2(right, y1)),
+                    0.0,
+                    egui::Color32::from_rgb(stripe.rgb.0, stripe.rgb.1, stripe.rgb.2),
+                );
+                let _ = x1;
+            }
+            if elapsed_ms < 220 {
+                return;
+            }
+        } else {
+            s.eject_anim = None;
+        }
+    }
+
+    // Strip geometry: rule + 74 pt cells + bottom margin, only
+    // when recent cartridges exist.
+    let has_strip = !s.recents.is_empty();
+    let strip_h = if has_strip { 1.0 + 74.0 } else { 0.0 };
+    let content_bottom = rect.bottom() - m - strip_h - if has_strip { 48.0 } else { 0.0 };
+    let top = rect.top() + m;
+
+    // Badge on c1–c7, fitted from the top margin down to the
+    // rule (minus 48 px), scaled to contain.
+    let (bx, bw) = grid.span(0, 7);
+    let badge_rect = Rect::from_min_max(
+        pos2(bx, top),
+        pos2((bx + bw).min(rect.right() - m), content_bottom.max(top + 1.0)),
+    );
+    // Drag over: the stripes rev 12 px to the right.
+    let rev = if drag_over { 12.0 } else { 0.0 };
+    if badge_rect.width() > 1.0 && badge_rect.height() > 1.0 {
+        painter.add(badge_mesh(&logo::U_POLY, badge_rect, 0.0));
+        painter.add(badge_mesh(&logo::C_POLY, badge_rect, rev));
+        painter.add(badge_mesh(&logo::E_POLY, badge_rect, rev));
+        painter.add(badge_mesh(&logo::K_POLY, badge_rect, rev));
+    }
+
+    // Two-line lockup top-aligned with the U, at c9–c12.
+    let (lx, lw) = grid.span(8, 12);
+    let size = display_pt(rect.width());
+    let lockup = egui::FontId::new(size, bold_family());
+    let lockup_reg = egui::FontId::new(size, egui::FontFamily::Proportional);
+    painter.text(
+        pos2(lx, top),
+        Align2::LEFT_TOP,
+        "uplcrane",
+        lockup,
+        INK,
+    );
+    painter.text(
+        pos2(lx, top + size * 1.1),
+        Align2::LEFT_TOP,
+        "player",
+        lockup_reg,
+        INK,
+    );
+
+    // Drop cue bottom-aligned with the U baseline.
+    let cue = if drag_over { "Release to boot." } else { "Drop a .zflat or .flatz cartridge anywhere." };
+    let cue_font = egui::FontId::new(BODY_PT, bold_family());
+    let chord_font = FontId::monospace(MONO_PT);
+    let cue_y = content_bottom - 16.0;
+    painter.text(pos2(lx, cue_y - 16.0), Align2::LEFT_TOP, cue, cue_font.clone(), INK);
+    painter.text(pos2(lx, cue_y), Align2::LEFT_TOP, "Open…  ⌘O", chord_font.clone(), INK_2);
+    // After an eject, one resume line under the cue.
+    if let Some(sh) = &shelved {
+        let resume = format!("Resume {} at tic {}  ⌘Z", sh.title, sh.tic);
+        let resp = ui.interact(
+            Rect::from_min_size(pos2(lx, cue_y + 16.0), vec2(lw, 16.0)),
+            ui.id().with("idle-resume"),
+            egui::Sense::click(),
+        );
+        painter.text(
+            pos2(lx, cue_y + 16.0),
+            Align2::LEFT_TOP,
+            resume,
+            cue_font.clone(),
+            if resp.hovered() { INV_HOVER } else { INK },
+        );
+        if resp.clicked() {
+            actions.push(UiAction::Resume);
+        }
+    }
+
+    // Clicking the badge opens the picker; it is the drop target.
+    let badge_resp = ui.interact(
+        badge_rect,
+        ui.id().with("idle-badge"),
+        egui::Sense::click(),
+    );
+    if badge_resp.clicked() {
+        actions.push(UiAction::OpenCartridge);
+    }
+
+    if !has_strip {
+        return;
+    }
+
+    // 1 px white rule across c1–c12, snapped to physical pixels.
+    let rule_y = (rect.bottom() - m - 74.0) * ppp / ppp;
+    let rule_y = (rule_y * ppp).round() / ppp;
+    painter.hline(
+        grid.col_left(0)..=grid.col_left(12) + 0.0,
+        rule_y,
+        Stroke::new(grid.rule_px, INK),
+    );
+
+    // Label cell (c1–c2) + up to 5 recent cells below the rule.
+    let label_y = rule_y + 12.0;
+    painter.text(pos2(grid.col_left(0), label_y), Align2::LEFT_TOP, "Recent", cue_font.clone(), INK);
+    painter.text(
+        pos2(grid.col_left(0), label_y + 16.0),
+        Align2::LEFT_TOP,
+        "local only",
+        chord_font.clone(),
+        INK_2,
+    );
+    for (i, recent) in s.recents.iter().take(5).enumerate() {
+        let (cx, cw) = grid.span(2 + i * 2, 4 + i * 2);
+        let cell = Rect::from_min_size(pos2(cx - grid.bleed, rule_y), vec2(cw + 2.0 * grid.bleed, 74.0));
+        let is_shelved = shelved.as_ref().is_some_and(|sh| sh.path == recent.path);
+        let resp = ui.interact(cell, ui.id().with(("recent", i)), egui::Sense::click());
+        if is_shelved {
+            painter.rect_filled(cell, 0.0, INK);
+        } else if resp.hovered() {
+            painter.rect_filled(cell, 0.0, TINT_HOVER);
+        }
+        let (title_c, sub_c, date_c) = if is_shelved {
+            (COBALT_INK, COBALT_INK, COBALT_INK)
+        } else {
+            (INK, INK, INK_2)
+        };
+        let tx = cx;
+        if !recent.exists {
+            painter.text(pos2(tx, label_y), Align2::LEFT_TOP, &recent.title, cue_font.clone(), MUTED);
+            painter.text(pos2(tx, label_y + 16.0), Align2::LEFT_TOP, &recent.filename, FontId::proportional(BODY_PT), MUTED);
+            painter.text(pos2(tx, label_y + 32.0), Align2::LEFT_TOP, "Not found", chord_font.clone(), MUTED);
+        } else {
+            painter.text(pos2(tx, label_y), Align2::LEFT_TOP, &recent.title, cue_font.clone(), title_c);
+            painter.text(pos2(tx, label_y + 16.0), Align2::LEFT_TOP, &recent.filename, FontId::proportional(BODY_PT), sub_c);
+            painter.text(pos2(tx, label_y + 32.0), Align2::LEFT_TOP, &recent.last_played, chord_font.clone(), date_c);
+            if is_shelved {
+                painter.text(pos2(tx, label_y + 48.0), Align2::LEFT_TOP, "⌘Z", chord_font.clone(), COBALT_INK);
+            }
+        }
+        if resp.clicked() {
+            if !recent.exists {
+                // Missing file: open the picker to locate it.
+                actions.push(UiAction::OpenCartridge);
+            } else if is_shelved {
+                actions.push(UiAction::Resume);
+            } else {
+                actions.push(UiAction::OpenRecent(recent.path.clone()));
+            }
+        }
+    }
+}
+
+/// C · E · K loader: the brand stripes are the only progress
+/// bar. C fills on read, E on expand/decode, K on boot to the
+/// first frame — each only when its stage really finishes.
+fn loader(ui: &mut Ui, rect: Rect, stage: LoadStage, name: &str) {
+    let ppp = ui.ctx().pixels_per_point();
+    let grid = swiss_grid(rect.min.x, rect.min.y, rect.width(), rect.height(), ppp);
+    let painter = ui.painter().clone();
+    let (bx, bw) = grid.span(0, 7);
+    let badge_rect = Rect::from_min_max(
+        pos2(bx, rect.top() + grid.margin),
+        pos2(
+            bx + bw,
+            (rect.bottom() - grid.margin - 122.0).max(rect.top() + grid.margin + 1.0),
+        ),
+    );
+    let done = match stage {
+        LoadStage::Reading => 0,
+        LoadStage::Decoding | LoadStage::Lowering => 1,
+        LoadStage::Compiling => 2,
+        LoadStage::Initializing => 3,
+    };
+    painter.add(badge_mesh(&logo::U_POLY, badge_rect, 0.0));
+    for (i, stripe) in [logo::C_POLY, logo::E_POLY, logo::K_POLY].iter().enumerate() {
+        if i < done {
+            painter.add(badge_mesh(stripe, badge_rect, 0.0));
+        }
+    }
+    let (lx, _) = grid.span(8, 12);
+    let label = stage_label(stage, name);
+    painter.text(
+        pos2(lx, badge_rect.bottom() - 32.0),
+        Align2::LEFT_TOP,
+        label,
+        egui::FontId::new(BODY_PT, bold_family()),
+        INK,
+    );
+    painter.text(
+        pos2(lx, badge_rect.bottom() - 16.0),
+        Align2::LEFT_TOP,
+        dash(name),
+        FontId::monospace(MONO_PT),
+        INK_2,
+    );
+    painter.text(
+        pos2(lx, badge_rect.bottom()),
+        Align2::LEFT_TOP,
+        format!("Step {} of 5", stage_index(stage)),
+        FontId::monospace(MONO_PT),
+        INK_2,
+    );
+}
+
+/// Auto-hiding bottom bar on the same 12 columns as the strip,
+/// so the rule and the columns line up across states: 1 px
+/// rule + 40 px row with `← Eject ⌘⌫` (c1–c2), the now-playing
+/// line (c3–c8), Resume while paused (c9–c10), and `⌘K`
+/// right-aligned (c11–c12).
+fn bottom_bar(ctx: &Context, rect: Rect, _s: &mut UiState, state: &SharedState, actions: &mut Vec<UiAction>) {
+    let ppp = ctx.pixels_per_point();
+    let grid = swiss_grid(rect.min.x, rect.min.y, rect.width(), rect.height(), ppp);
+    let paused = matches!(state.phase, RuntimePhase::Paused);
+    let t = &state.telemetry;
+    let bg = if paused {
+        egui::Color32::from_rgba_unmultiplied(0x0B, 0x2F, 0xD8, 235)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 224)
+    };
+    let bar_h = 41.0;
+    let band = Rect::from_min_max(
+        pos2(rect.min.x + grid.margin, rect.bottom() - grid.margin - bar_h),
+        pos2(rect.right() - grid.margin, rect.bottom() - grid.margin),
+    );
+    if band.width() <= 0.0 {
+        return;
+    }
+    egui::Area::new("bottom-bar".into())
+        .fixed_pos(band.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(vec2(band.width(), bar_h));
+            ui.set_max_size(vec2(band.width(), bar_h));
+            ui.painter().rect_filled(
+                Rect::from_min_size(ui.min_rect().min, vec2(band.width(), bar_h)),
+                0.0,
+                bg,
+            );
+            // 1 px rule across c1–c12.
+            let (rx, rw) = grid.span(0, 12);
+            let y = ui.min_rect().min.y;
+            ui.painter().hline(rx..=(rx + rw), y, Stroke::new(grid.rule_px, INK));
+            ui.horizontal(|ui| {
+                ui.set_min_height(40.0);
+                let (ex, ew) = grid.span(0, 2);
+                let _ = (ex, ew);
+                if ui
+                    .button(RichText::new("← Eject  ⌘⌫").size(BODY_PT).color(INK))
+                    .on_hover_text(format!("Eject {} and return to uplcrane player", dash(&t.title)))
+                    .clicked()
+                {
+                    actions.push(UiAction::Eject);
+                }
+                let (nx, nw) = grid.span(2, 8);
+                let _ = (nx, nw);
+                let hz = if t.target_hz > 0.0 {
+                    format!("{:.0} Hz", t.target_hz)
+                } else {
+                    "Uncapped".to_string()
+                };
+                let now_playing = if paused {
+                    format!("{}   Paused   tic {}", dash(&t.title), fmt_int(t.tic_count as i64))
+                } else {
+                    format!("{}   {hz}   tic {}", dash(&t.title), fmt_int(t.tic_count as i64))
+                };
+                ui.label(RichText::new(now_playing).monospace().size(MONO_PT).color(INK_2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .button(RichText::new("⌘K").monospace().size(MONO_PT).color(INK_2))
+                        .clicked()
+                    {
+                        actions.push(UiAction::TogglePalette);
+                    }
+                    if paused && ui.button(RichText::new("Resume  ⌘P").size(BODY_PT).color(INK)).clicked() {
+                        actions.push(UiAction::TogglePause);
+                    }
+                });
+            });
         });
-    });
+}
+
+/// `⌘K` command palette: one text field over every action,
+/// recent cartridge, and setting, with the chord on the right.
+/// Opening it pauses the game; closing it resumes, unless the
+/// picked command keeps it paused.
+fn palette_window(ctx: &Context, s: &mut UiState, state: &SharedState, actions: &mut Vec<UiAction>) {
+    let t = &state.telemetry;
+    let phase = &state.phase;
+    let loaded = matches!(phase, RuntimePhase::Running | RuntimePhase::Paused);
+    let paused = matches!(phase, RuntimePhase::Paused);
+    let shelved = state.shelf.clone();
+    let mut entries: Vec<(&str, &str, UiAction)> = vec![
+        ("Open cartridge…", "⌘O", UiAction::OpenCartridge),
+        ("Add asset pack…", "⌥⌘O", UiAction::OpenAsset),
+        ("Pause / Resume", "⌘P", UiAction::TogglePause),
+        ("Eject cartridge", "⌘⌫", UiAction::Eject),
+        ("Command palette", "⌘K", UiAction::TogglePalette),
+        ("Keyboard shortcuts", "⌘/", UiAction::ToggleShortcuts),
+        ("Shader: Pixel", "⌘G", UiAction::SetShader(ShaderMode::Pixel)),
+        ("Shader: Scanlines", "⌘G", UiAction::SetShader(ShaderMode::Scanlines)),
+        ("Shader: CRT", "⌘G", UiAction::SetShader(ShaderMode::Crt)),
+        ("Surround: Dark Room", "", UiAction::SetSurround(Surround::DarkRoom)),
+        ("Surround: Cobalt", "", UiAction::SetSurround(Surround::Cobalt)),
+        ("Fullscreen", "F11", UiAction::ToggleFullscreen),
+        ("Save screenshot", "", UiAction::SaveScreenshot),
+        ("Show inspector", "⌘E", UiAction::ToggleInspector),
+    ];
+    if paused {
+        entries.push(("Reset", "", UiAction::Reset));
+        entries.push(("Step one tic", "", UiAction::StepOneTic));
+        entries.push(("Clock: Native", "", UiAction::SetClock(ClockMode::Native)));
+        entries.push(("Clock: 35 Hz", "", UiAction::SetClock(ClockMode::Hz35)));
+        entries.push(("Clock: 60 Hz", "", UiAction::SetClock(ClockMode::Hz60)));
+        entries.push(("Clock: Uncapped", "", UiAction::SetClock(ClockMode::Uncapped)));
+        entries.push(("Record from reset", "", UiAction::StartRecording));
+        entries.push(("Verify replay…", "", UiAction::VerifyReplay));
+    }
+    if shelved.is_some() && !loaded {
+        entries.push(("Resume shelved cartridge", "⌘Z", UiAction::Resume));
+        entries.push(("Discard shelf", "", UiAction::DiscardShelf));
+    }
+    let _ = t;
+    egui::Window::new("palette")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_TOP, vec2(0.0, 64.0))
+        .fixed_size(vec2(420.0, 320.0))
+        .show(ctx, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut s.palette_query)
+                    .hint_text("eject, shader crt, clock 60, open doom…")
+                    .desired_width(396.0),
+            );
+            // Focus the field on open.
+            if s.palette_query.is_empty() {
+                resp.request_focus();
+            }
+            let q = s.palette_query.to_lowercase();
+            let mut shown = 0;
+            ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (name, chord, action) in &entries {
+                    if !q.is_empty()
+                        && !name.to_lowercase().contains(&q)
+                        && !chord.to_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    ui.horizontal(|ui| {
+                        if ui.button(*name).clicked() {
+                            actions.push(action.clone());
+                            s.palette_open = false;
+                            s.palette_query.clear();
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(*chord).monospace().size(MONO_PT).color(INK_2));
+                        });
+                    });
+                }
+                for r in s.recents.clone() {
+                    let name = format!("Open recent: {}", r.title);
+                    if !q.is_empty() && !name.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    shown += 1;
+                    if ui.button(&name).clicked() {
+                        actions.push(UiAction::OpenRecent(r.path.clone()));
+                        s.palette_open = false;
+                        s.palette_query.clear();
+                    }
+                }
+            });
+            if shown == 0 {
+                ui.label(RichText::new("No match").color(INK_2));
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // Enter runs the first visible command.
+                let q = s.palette_query.to_lowercase();
+                if let Some((_, _, action)) = entries.iter().find(|(name, chord, _)| {
+                    q.is_empty() || name.to_lowercase().contains(&q) || chord.to_lowercase().contains(&q)
+                }) {
+                    actions.push(action.clone());
+                    s.palette_open = false;
+                    s.palette_query.clear();
+                }
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                s.palette_open = false;
+                s.palette_query.clear();
+            }
+        });
+}
+
+/// Keyboard-shortcuts sheet, generated from the same action
+/// registry as the palette and menus.
+fn shortcuts_window(ctx: &Context, s: &mut UiState, actions: &mut Vec<UiAction>) {
+    egui::Window::new("shortcuts")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(420.0, 380.0))
+        .show(ctx, |ui| {
+            ui.label(RichText::new("Keyboard Shortcuts").size(TITLE_PT).color(INK));
+            ui.add_space(SP_8);
+            for (action, chord) in [
+                ("Open cartridge", "⌘O / Ctrl+Shift+O"),
+                ("Eject / Discard", "⌘⌫ / Ctrl+Shift+Backspace"),
+                ("Resume shelved", "⌘Z / Ctrl+Shift+Z"),
+                ("Pause / Resume", "⌘P / Ctrl+Shift+P"),
+                ("Command palette", "⌘K / Ctrl+Shift+K"),
+                ("Cycle shader", "⌘G / Ctrl+Shift+G"),
+                ("Fullscreen", "F11 (⌃⌘F on macOS)"),
+                ("Inspector", "⌘E / Ctrl+Shift+E"),
+                ("Release pointer", "Hold Esc 1 s"),
+                ("Close palette / sheet", "Esc"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(action).color(INK));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(chord).monospace().size(MONO_PT).color(INK_2));
+                    });
+                });
+            }
+            ui.add_space(SP_16);
+            if ui.button("Close").clicked() {
+                actions.push(UiAction::ToggleShortcuts);
+                let _ = s;
+            }
+        });
 }
 
 fn inspector(ui: &mut Ui, s: &mut UiState, state: &SharedState, actions: &mut Vec<UiAction>) {
@@ -470,46 +1196,10 @@ fn viewport(ui: &mut Ui, rect: Rect, s: &mut UiState, state: &SharedState, actio
     let t = &state.telemetry;
     match &state.phase {
         RuntimePhase::Empty => {
-            let drop = (!s.drag_paths.is_empty()).then(|| drop_label(&s.drag_paths));
-            let highlight = matches!(drop, Some(Some(_)));
-            let pending = s.pending_asset.clone();
-            let h = if pending.is_some() { 196.0 } else { 172.0 };
-            centered_card(ui, rect, vec2(456.0, h), highlight, |ui| {
-                let heading = match drop {
-                    Some(Some(label)) => label,
-                    Some(None) => "Unsupported file type",
-                    None => "Open a cartridge",
-                };
-                title(ui, heading, TEXT);
-                ui.add_space(SP_8);
-                body(ui, "Drop a .zflat cartridge or a .flat program onto this window.", TEXT_2);
-                body(ui, "Asset packs (.wad, .sfc, .dhb1) can be dropped with it or after it.", TEXT_2);
-                if let Some(asset) = &pending {
-                    ui.add_space(SP_4);
-                    body(ui, &format!("Asset ready: {asset}"), TEXT);
-                }
-                ui.add_space(SP_16);
-                if control(ui, "Open Cartridge", Kind::Primary, true, 0.0).clicked() {
-                    actions.push(UiAction::OpenCartridge);
-                }
-            });
+            idle_screen(ui, rect, s, state, actions);
         }
         RuntimePhase::Loading(stage) => {
-            centered_column(ui, rect, 360.0, 72.0, |ui| {
-                ui.horizontal(|ui| {
-                    // Centre the spinner + label pair as one unit.
-                    let label = stage_label(*stage, &s.loading_name);
-                    let w = text_galley(ui, label, FontId::proportional(BODY_PT)).size().x + 16.0 + SP_8;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    ui.add(egui::Spinner::new().size(16.0).color(TEXT_2));
-                    ui.label(RichText::new(label).color(TEXT));
-                });
-                ui.add_space(SP_4);
-                body(ui, dash(&s.loading_name), TEXT_2);
-                ui.label(
-                    RichText::new(format!("Step {} of 5", stage_index(*stage))).color(MUTED),
-                );
-            });
+            loader(ui, rect, *stage, &s.loading_name);
         }
         RuntimePhase::AssetRequired { kind, expected_extensions } => {
             let highlight = matches!(drop_label(&s.drag_paths), Some(_));
